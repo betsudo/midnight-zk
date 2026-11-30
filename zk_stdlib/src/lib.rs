@@ -1977,13 +1977,27 @@ pub fn setup_vk<R: Relation>(
 
 /// Generates a proving key for a `MidnightCircuit<R>` circuit.
 pub fn setup_pk<R: Relation>(relation: &R, vk: &MidnightVK) -> MidnightPK<R> {
+    setup_pk_with_cosets(relation, vk, true)
+}
+
+/// Generate a key for a relation with an explicit fixed/permutation coset cache policy.
+pub fn setup_pk_with_cosets<R: Relation>(
+    relation: &R,
+    vk: &MidnightVK,
+    build_cosets: bool,
+) -> MidnightPK<R> {
     let circuit = MidnightCircuit::new(
         relation,
         Value::unknown(),
         Value::unknown(),
         Some(vk.k() as u32),
     );
-    let pk = BlstPLONK::<MidnightCircuit<R>>::setup_pk(&circuit, &vk.vk);
+    let pk = if build_cosets {
+        BlstPLONK::<MidnightCircuit<R>>::setup_pk(&circuit, &vk.vk)
+    } else {
+        plonk::keygen_pk_with_cosets(vk.vk.clone(), &circuit, false)
+            .expect("keygen_pk should not fail")
+    };
     MidnightPK {
         k: vk.k(),
         relation: relation.clone(),

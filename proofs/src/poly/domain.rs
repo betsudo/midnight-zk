@@ -238,7 +238,7 @@ impl<F: WithSmallOrderMulGroup<3>> EvaluationDomain<F> {
     pub fn coeff_to_lagrange(&self, mut a: Polynomial<F, Coeff>) -> Polynomial<F, LagrangeCoeff> {
         assert_eq!(a.values.len(), 1 << self.k);
 
-        best_fft(&mut a.values, self.omega, self.k);
+        Self::fft(&mut a.values, self.omega, self.k);
 
         Polynomial {
             values: a.values,
@@ -254,12 +254,65 @@ impl<F: WithSmallOrderMulGroup<3>> EvaluationDomain<F> {
     ) -> Polynomial<F, ExtendedLagrangeCoeff> {
         assert_eq!(a.values.len(), 1 << self.k);
 
-        self.distribute_powers_zeta(&mut a.values, true);
         a.values.resize(self.extended_len(), F::ZERO);
-        best_fft(&mut a.values, self.extended_omega, self.extended_k);
+        self.transform_padded_coefficients(&mut a.values);
 
         Polynomial {
             values: a.values,
+            _marker: PhantomData,
+        }
+    }
+
+    /// Transform a base coefficient polynomial followed by zero padding in place.
+    pub(crate) fn transform_padded_coefficients(&self, values: &mut [F]) {
+        assert_eq!(values.len(), self.extended_len());
+        self.distribute_powers_zeta(&mut values[..self.n as usize], true);
+        #[cfg(feature = "bench-trace-phases")]
+        if self.extended_k >= 20
+            && std::env::var("MIDNIGHT_BENCH_FACTORED_TWIDDLES").as_deref() == Ok("1")
+        {
+            midnight_curves::fft::fft_with_factored_twiddles(
+                values,
+                self.extended_omega,
+                self.extended_k,
+            );
+            return;
+        }
+        Self::fft(values, self.extended_omega, self.extended_k);
+    }
+
+    #[cfg(all(
+        unix,
+        feature = "bench-trace-phases",
+        feature = "disk-spill",
+        not(target_family = "wasm")
+    ))]
+    pub(crate) fn extended_coset_residue(
+        &self,
+        coefficients: &[F],
+        residue: usize,
+    ) -> Polynomial<F, ExtendedLagrangeCoeff> {
+        assert_eq!(coefficients.len(), self.n as usize);
+        assert!(residue < self.extended_len() / coefficients.len());
+
+        // For output indices residue + stride * j, the evaluation point is
+        // (g_coset * extended_omega^residue) * omega^j.
+        let shift = self.g_coset * self.extended_omega.pow_vartime([residue as u64]);
+        let mut values = coefficients.to_vec();
+        parallelize(&mut values, |values, start| {
+            let mut power = shift.pow_vartime([start as u64]);
+            for value in values {
+                *value *= &power;
+                power *= &shift;
+            }
+        });
+        if self.k >= 20 && std::env::var("MIDNIGHT_BENCH_FACTORED_TWIDDLES").as_deref() == Ok("1") {
+            midnight_curves::fft::fft_with_factored_twiddles(&mut values, self.omega, self.k);
+        } else {
+            Self::fft(&mut values, self.omega, self.k);
+        }
+        Polynomial {
+            values,
             _marker: PhantomData,
         }
     }
@@ -308,7 +361,7 @@ impl<F: WithSmallOrderMulGroup<3>> EvaluationDomain<F> {
         a.values.truncate(self.n as usize);
         self.distribute_powers_zeta(&mut a.values, false);
 
-        best_fft(&mut a.values, self.omega, self.k);
+        Self::fft(&mut a.values, self.omega, self.k);
 
         Polynomial {
             values: a.values,
@@ -364,11 +417,18 @@ impl<F: WithSmallOrderMulGroup<3>> EvaluationDomain<F> {
         });
     }
 
+    fn fft(a: &mut [F], omega: F, log_n: u32) {
+        best_fft(a, omega, log_n);
+    }
+
     fn ifft(a: &mut [F], omega_inv: F, log_n: u32, divisor: F) {
         best_fft(a, omega_inv, log_n);
+        Self::normalize_ifft(a, divisor);
+    }
+
+    fn normalize_ifft(a: &mut [F], divisor: F) {
         parallelize(a, |a, _| {
             for a in a {
-                // Finish iFFT
                 *a *= &divisor;
             }
         });

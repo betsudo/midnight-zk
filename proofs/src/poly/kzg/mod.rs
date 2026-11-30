@@ -144,7 +144,15 @@ where
         //
         // The (len, i) key provides a deterministic total order even when two sets
         // share the same cardinality.
-        let (q_polys, point_sets) = {
+        #[cfg(feature = "bench-trace-phases")]
+        let bounded_opening = std::env::var("MIDNIGHT_BENCH_BOUNDED_OPENING").as_deref() == Ok("1");
+        #[cfg(not(feature = "bench-trace-phases"))]
+        let bounded_opening = false;
+        let (q_polys, point_sets) = if bounded_opening {
+            let mut ordered: Vec<_> = point_sets.into_iter().zip(q_polys).enumerate().collect();
+            ordered.sort_by_key(|(index, (points, _))| (points.len(), *index));
+            ordered.into_iter().map(|(_, (points, poly))| (poly, points)).unzip()
+        } else {
             let mut order: Vec<usize> = (0..point_sets.len()).collect();
             order.sort_by_key(|&i| (point_sets[i].len(), i));
             let q_polys: Vec<_> = order.iter().map(|&i| q_polys[i].clone()).collect();
@@ -152,7 +160,22 @@ where
             (q_polys, point_sets)
         };
 
-        let f_poly = {
+        let f_poly = if bounded_opening {
+            let mut values = vec![E::Fr::ZERO; 1 << params.max_k() as usize];
+            for ((points, q_poly), weight) in point_sets.iter().zip(&q_polys).zip(powers(x2)) {
+                let mut quotient = q_poly.values.clone();
+                for point in points {
+                    divide_opening_polynomial(&mut quotient, *point);
+                }
+                for (coefficient, quotient) in values.iter_mut().zip(quotient) {
+                    *coefficient += quotient * weight;
+                }
+            }
+            Polynomial {
+                values,
+                _marker: PhantomData,
+            }
+        } else {
             let f_polys = point_sets
                 .iter()
                 .zip(q_polys.clone())
@@ -198,7 +221,12 @@ where
         };
         let v = eval_polynomial(&final_poly, x3);
 
-        let pi = {
+        let pi = if bounded_opening {
+            let mut pi_poly = final_poly;
+            pi_poly.values[0] -= v;
+            divide_opening_polynomial(&mut pi_poly.values, x3);
+            Self::commit(params, &pi_poly)
+        } else {
             let pi_poly = Polynomial {
                 values: kate_division(&(&final_poly - v).values, x3),
                 _marker: PhantomData,
@@ -517,5 +545,16 @@ mod tests {
             .unwrap();
 
         transcript.finalize()
+    }
+}
+
+/// Synthetic division in place. Coefficients are stored from low to high
+/// degree and the remainder is discarded as in `kate_division`.
+fn divide_opening_polynomial<F: Field>(values: &mut Vec<F>, root: F) {
+    let mut carry = values.pop().expect("opening polynomial cannot be empty");
+    for coefficient in values.iter_mut().rev() {
+        let next = *coefficient + carry * root;
+        *coefficient = carry;
+        carry = next;
     }
 }

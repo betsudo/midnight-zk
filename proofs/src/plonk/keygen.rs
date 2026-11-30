@@ -300,6 +300,20 @@ where
     CS: PolynomialCommitmentScheme<F>,
     ConcreteCircuit: Circuit<F>,
 {
+    keygen_pk_with_cosets(vk, circuit, true)
+}
+
+/// Generate a proving key, optionally deferring fixed and permutation cosets.
+pub fn keygen_pk_with_cosets<F, CS, ConcreteCircuit>(
+    vk: VerifyingKey<F, CS>,
+    circuit: &ConcreteCircuit,
+    build_cosets: bool,
+) -> Result<ProvingKey<F, CS>, Error>
+where
+    F: WithSmallOrderMulGroup<3>,
+    CS: PolynomialCommitmentScheme<F>,
+    ConcreteCircuit: Circuit<F>,
+{
     let mut cs = ConstraintSystem::default();
     #[cfg(feature = "circuit-params")]
     let config = ConcreteCircuit::configure_with_params(&mut cs, circuit.params());
@@ -333,21 +347,24 @@ where
     let fixed_polys: Vec<_> =
         fixed.par_iter().map(|poly| vk.domain.lagrange_to_coeff(poly.clone())).collect();
 
-    let fixed_cosets = fixed_polys
-        .par_iter()
-        .map(|poly| vk.domain.coeff_to_extended(poly.clone()))
-        .collect();
+    let fixed_cosets = if build_cosets {
+        fixed_polys
+            .par_iter()
+            .map(|poly| vk.domain.coeff_to_extended(poly.clone()))
+            .collect()
+    } else {
+        Vec::new()
+    };
 
-    let permutation_pk = assembly.permutation.build_pk::<F>(&vk.domain, &cs.permutation);
+    let permutation_pk =
+        assembly.permutation.build_pk::<F>(&vk.domain, &cs.permutation, build_cosets);
 
-    let [l0, l_last, l_active_row] = compute_lagrange_polys(&vk, &cs);
+    let lagrange_masks = super::LagrangeMasks::Heap(compute_lagrange_polys(&vk, &cs));
     // Compute the optimized evaluation data structure
     let ev = Evaluator::new(&vk.cs);
     Ok(ProvingKey {
         vk,
-        l0,
-        l_last,
-        l_active_row,
+        lagrange_masks,
         fixed_values: fixed,
         fixed_polys,
         fixed_cosets,
@@ -382,7 +399,7 @@ where
         *evaluation = F::ONE;
     }
     let l_blind = vk.domain.lagrange_to_coeff(l_blind);
-    let l_blind = vk.domain.coeff_to_extended(l_blind);
+    let mut l_active_row = vk.domain.coeff_to_extended(l_blind);
 
     // Compute l_last(X) which evaluates to 1 on the first inactive row (just
     // before the blinding factors) and 0 otherwise over the domain
@@ -392,13 +409,12 @@ where
     let l_last = vk.domain.lagrange_to_coeff(l_last);
     let l_last = vk.domain.coeff_to_extended(l_last);
 
-    // Compute l_active_row(X)
+    // Reuse the extended blinding mask to compute l_active_row(X).
     let one = F::ONE;
-    let mut l_active_row = vk.domain.empty_extended();
     parallelize(&mut l_active_row, |values, start| {
         for (i, value) in values.iter_mut().enumerate() {
             let idx = i + start;
-            *value = one - (l_last[idx] + l_blind[idx]);
+            *value = one - (l_last[idx] + *value);
         }
     });
 

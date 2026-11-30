@@ -18,10 +18,13 @@
 
 use std::{io, path::PathBuf};
 
+use ff::WithSmallOrderMulGroup;
+
 #[cfg(all(feature = "disk-spill", not(target_family = "wasm")))]
 use super::mmap_pk::{spill_with_transform, MmappedPolys};
 use crate::poly::{
-    polynomial_views, Coeff, ExtendedLagrangeCoeff, Polynomial, PolynomialRead, PolynomialView,
+    polynomial_views, Coeff, EvaluationDomain, ExtendedLagrangeCoeff, Polynomial, PolynomialRead,
+    PolynomialView,
 };
 
 /// How one proof stores its extended-domain cosets.
@@ -60,10 +63,92 @@ impl CosetStoragePolicy {
     }
 
     #[cfg(all(feature = "disk-spill", not(target_family = "wasm")))]
-    fn spill_dir_at(&self, k: u32) -> Option<Option<&std::path::Path>> {
+    pub(super) fn spill_dir_at(&self, k: u32) -> Option<Option<&std::path::Path>> {
         match self {
             Self::Spill { min_k, dir } if k >= *min_k => Some(dir.as_deref()),
             _ => None,
+        }
+    }
+}
+
+/// A full-domain prover column that can borrow anonymous spill storage.
+#[derive(Clone, Debug)]
+pub(crate) enum TraceColumn<F, B> {
+    Heap(Polynomial<F, B>),
+    #[cfg(all(feature = "disk-spill", not(target_family = "wasm")))]
+    Mapped(std::sync::Arc<MmappedPolys<F, B>>),
+}
+
+impl<F, B> PolynomialRead<F> for TraceColumn<F, B> {
+    type Basis = B;
+
+    fn values(&self) -> &[F] {
+        match self {
+            Self::Heap(poly) => poly.values(),
+            #[cfg(all(feature = "disk-spill", not(target_family = "wasm")))]
+            Self::Mapped(mapped) => mapped.column(0),
+        }
+    }
+}
+
+impl<F, B> std::ops::Deref for TraceColumn<F, B> {
+    type Target = [F];
+
+    fn deref(&self) -> &[F] {
+        self.values()
+    }
+}
+
+#[cfg(all(
+    unix,
+    feature = "bench-trace-phases",
+    feature = "disk-spill",
+    not(target_family = "wasm")
+))]
+impl<F, B> TraceColumn<F, B> {
+    pub(super) fn advise_reads(&self, advice: memmap2::Advice) -> io::Result<()> {
+        match self {
+            Self::Heap(_) => Ok(()),
+            Self::Mapped(mapped) => mapped.advise_reads(advice),
+        }
+    }
+}
+
+impl<F: Copy, B> TraceColumn<F, B> {
+    pub(crate) fn store_if_owned(self, k: u32, policy: &CosetStoragePolicy) -> io::Result<Self> {
+        match self {
+            Self::Heap(column) => Self::store(column, k, policy),
+            #[cfg(all(feature = "disk-spill", not(target_family = "wasm")))]
+            mapped => Ok(mapped),
+        }
+    }
+
+    pub(crate) fn store(
+        column: Polynomial<F, B>,
+        k: u32,
+        policy: &CosetStoragePolicy,
+    ) -> io::Result<Self> {
+        #[cfg(all(feature = "disk-spill", not(target_family = "wasm")))]
+        if let Some(directory) = policy.spill_dir_at(k) {
+            let width = column.values().len();
+            let mapped =
+                super::mmap_pk::spill_iter_to_disk(directory, std::iter::once(column), 1, width)?;
+            return Ok(Self::Mapped(std::sync::Arc::new(mapped)));
+        }
+        #[cfg(not(all(feature = "disk-spill", not(target_family = "wasm"))))]
+        let _ = (k, policy);
+        Ok(Self::Heap(column))
+    }
+
+    pub(crate) fn view(&self) -> PolynomialView<'_, F, B> {
+        PolynomialView::new(self.values())
+    }
+
+    pub(crate) fn into_owned(self) -> Polynomial<F, B> {
+        match self {
+            Self::Heap(poly) => poly,
+            #[cfg(all(feature = "disk-spill", not(target_family = "wasm")))]
+            Self::Mapped(mapped) => PolynomialView::new(mapped.column(0)).materialise(),
         }
     }
 }
@@ -83,6 +168,84 @@ impl<F> Cosets<F> {
             Self::Spilled(polys) => polys.views(),
         }
     }
+
+    #[cfg(all(feature = "disk-spill", not(target_family = "wasm")))]
+    fn from_spill(spilled: MmappedPolys<F, ExtendedLagrangeCoeff>) -> Self {
+        #[cfg(all(unix, feature = "bench-trace-phases"))]
+        if std::env::var("MIDNIGHT_BENCH_LIMIT_COSET_READ_AHEAD").as_deref() == Ok("1") {
+            if let Err(error) = spilled.limit_read_ahead() {
+                tracing::debug!(%error, "coset read-ahead hint was declined");
+            }
+        }
+        Self::Spilled(spilled)
+    }
+}
+
+pub(super) fn build_fixed_cosets<F, P>(
+    polys: &[P],
+    domain: &EvaluationDomain<F>,
+    policy: &CosetStoragePolicy,
+) -> io::Result<Cosets<F>>
+where
+    F: WithSmallOrderMulGroup<3>,
+    P: PolynomialRead<F, Basis = Coeff>,
+{
+    #[cfg(all(
+        unix,
+        feature = "bench-trace-phases",
+        feature = "disk-spill",
+        not(target_family = "wasm")
+    ))]
+    if let Some(dir) = policy.spill_dir_at(domain.k()) {
+        use super::mmap_pk::{spill_segmented_cosets, SegmentedResidueStorage};
+
+        let residue_storage =
+            match std::env::var("MIDNIGHT_BENCH_SEGMENTED_FIXED_COSETS").as_deref() {
+                Ok("1") => Some(SegmentedResidueStorage::Spill),
+                Ok("heap-residues") => Some(SegmentedResidueStorage::Heap),
+                _ => None,
+            };
+        if let Some(residue_storage) = residue_storage {
+            if domain.extended_len() > (1 << domain.k()) {
+                return spill_segmented_cosets(dir, polys, domain, residue_storage)
+                    .map(Cosets::from_spill);
+            }
+        }
+    }
+    build_domain_cosets(polys, domain, policy)
+}
+
+pub(super) fn build_domain_cosets<F, P>(
+    polys: &[P],
+    domain: &EvaluationDomain<F>,
+    policy: &CosetStoragePolicy,
+) -> io::Result<Cosets<F>>
+where
+    F: WithSmallOrderMulGroup<3>,
+    P: PolynomialRead<F, Basis = Coeff>,
+{
+    #[cfg(all(
+        feature = "bench-trace-phases",
+        feature = "disk-spill",
+        not(target_family = "wasm")
+    ))]
+    if let (Ok("1"), Some(dir)) = (
+        std::env::var("MIDNIGHT_BENCH_DIRECT_COSET_NTT").as_deref(),
+        policy.spill_dir_at(domain.k()),
+    ) {
+        let mapped = super::mmap_pk::spill_transform_into(
+            dir,
+            polys,
+            1 << domain.k(),
+            domain.extended_len(),
+            F::ZERO,
+            |values| domain.transform_padded_coefficients(values),
+        )?;
+        return Ok(Cosets::from_spill(mapped));
+    }
+    build_cosets(polys, domain.k(), policy, |poly| {
+        domain.coeff_to_extended(poly.materialise())
+    })
 }
 
 pub(crate) fn build_cosets<F, P, T>(
@@ -99,7 +262,7 @@ where
     #[cfg(all(feature = "disk-spill", not(target_family = "wasm")))]
     if let Some(dir) = policy.spill_dir_at(k) {
         if !polys.is_empty() {
-            return spill_with_transform(dir, polys, to_extended).map(Cosets::Spilled);
+            return spill_with_transform(dir, polys, to_extended).map(Cosets::from_spill);
         }
     }
     #[cfg(not(all(feature = "disk-spill", not(target_family = "wasm"))))]

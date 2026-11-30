@@ -98,6 +98,7 @@ committed-instances = []
 
 # Feature to expose internal prover types and benchmarking utilities.
 bench-internal = ["criterion"]
+bench-trace-phases = ["midnight-curves/bench-factored-twiddles"]
 
 [lib]
 bench = false

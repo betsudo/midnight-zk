@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+
+* Add CPU benchmark phase profiling and opt-in streamed key and bounded scratch paths for the Ledger 9 mobile fixture.
 ### Added
 * Add opt-in `native-memory` proving with explicit per-request mapped SRS/key and coset storage policies, and request-local cancellation. Default proving remains heap-backed and serialized key/SRS formats remain compatible with 0.8.2.
 * Add published-source SRS format coverage and native storage policy tests.

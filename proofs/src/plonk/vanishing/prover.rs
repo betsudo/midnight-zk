@@ -7,7 +7,7 @@ use rayon::current_num_threads;
 
 use super::Argument;
 use crate::{
-    plonk::Error,
+    plonk::{cosets::TraceColumn, CosetStoragePolicy, Error, ProveWithPolicyError, ProverContext},
     poly::{
         commitment::PolynomialCommitmentScheme, Coeff, EvaluationDomain, ExtendedLagrangeCoeff,
         Polynomial, ProverQuery,
@@ -19,12 +19,12 @@ use crate::{
 #[cfg_attr(feature = "bench-internal", derive(Clone))]
 #[derive(Debug)]
 pub(crate) struct Committed<F: PrimeField> {
-    pub(crate) random_poly: Polynomial<F, Coeff>,
+    pub(crate) random_poly: TraceColumn<F, Coeff>,
 }
 
 #[cfg_attr(feature = "bench-internal", derive(Clone))]
 pub(crate) struct Constructed<F: PrimeField> {
-    h_pieces: Vec<Polynomial<F, Coeff>>,
+    h_pieces: Vec<TraceColumn<F, Coeff>>,
     committed: Committed<F>,
 }
 
@@ -78,11 +78,19 @@ impl<F: WithSmallOrderMulGroup<3>, CS: PolynomialCommitmentScheme<F>> Argument<F
         let c = CS::commit(params, &random_poly);
         transcript.write(&c)?;
 
-        Ok(Committed { random_poly })
+        Ok(Committed {
+            random_poly: TraceColumn::Heap(random_poly),
+        })
     }
 }
 
 impl<F: WithSmallOrderMulGroup<3>> Committed<F> {
+    pub(crate) fn store(self, k: u32, policy: &CosetStoragePolicy) -> std::io::Result<Self> {
+        Ok(Self {
+            random_poly: self.random_poly.store_if_owned(k, policy)?,
+        })
+    }
+
     pub(crate) fn construct<CS: PolynomialCommitmentScheme<F>, T: Transcript>(
         self,
         params: &CS::Parameters,
@@ -90,22 +98,66 @@ impl<F: WithSmallOrderMulGroup<3>> Committed<F> {
         h_poly: Polynomial<F, ExtendedLagrangeCoeff>,
         transcript: &mut T,
         rng: &mut (impl RngCore + CryptoRng),
-    ) -> Result<Constructed<F>, Error>
+        context: &ProverContext,
+    ) -> Result<Constructed<F>, ProveWithPolicyError>
     where
         CS::Commitment: Hashable<T::Hash>,
         F: Hashable<T::Hash>,
     {
         // Divide by t(X) = X^{params.n} - 1.
-        let h_poly = domain.divide_by_vanishing_poly(h_poly);
+        let h_poly = {
+            let _phase = context.span("quotient.divide_vanishing");
+            domain.divide_by_vanishing_poly(h_poly)
+        };
 
         // Obtain final h(X) polynomial
-        let mut h_poly = domain.extended_to_coeff(h_poly);
+        let mut h_poly = {
+            let _phase = context.span("quotient.inverse_ntt");
+            domain.extended_to_coeff(h_poly)
+        };
 
         // Let n := size of evaluation domain
         // Let d := degree of constraint system
         // Hence, the degree of the quotient poly is: d*(n-1) - n = (d-1)*(n-1) - 1,
         // and a domain of size (d-1)*(n-1) suffices to correctly represent it
         h_poly.truncate((domain.n - 1) as usize * domain.get_quotient_poly_degree());
+
+        #[cfg(all(
+            feature = "bench-trace-phases",
+            feature = "disk-spill",
+            not(target_family = "wasm")
+        ))]
+        if std::env::var("MIDNIGHT_BENCH_SPILL_QUOTIENT_PIECES").as_deref() == Ok("1") {
+            let storage = context.config.coset_policy();
+            if storage.should_spill_at(domain.k()) {
+                let _phase = context.span("quotient.commit_pieces");
+                let stride = (domain.n - 1) as usize;
+                let chunk_count = h_poly.len() / stride;
+                assert!(chunk_count >= 2);
+                let mut h_pieces = Vec::with_capacity(chunk_count);
+                let mut incoming_blind = F::ZERO;
+                for (index, coefficients) in h_poly.chunks_exact(stride).enumerate() {
+                    let mut piece = Vec::with_capacity(stride + 1);
+                    piece.extend_from_slice(coefficients);
+                    piece[0] -= incoming_blind;
+                    let outgoing_blind = if index + 1 < chunk_count {
+                        F::random(&mut *rng)
+                    } else {
+                        F::ZERO
+                    };
+                    piece.push(outgoing_blind);
+                    incoming_blind = outgoing_blind;
+                    let piece = domain.coeff_from_vec(piece);
+                    transcript.write(&CS::commit(params, &piece)).map_err(Error::from)?;
+                    let _spill = context.span("quotient.spill_piece");
+                    h_pieces.push(TraceColumn::store(piece, domain.k(), &storage)?);
+                }
+                return Ok(Constructed {
+                    h_pieces,
+                    committed: self,
+                });
+            }
+        }
 
         // Split h(X) up into pieces
         let mut h_pieces = h_poly
@@ -120,16 +172,18 @@ impl<F: WithSmallOrderMulGroup<3>> Committed<F> {
             h_pieces.into_iter().map(|h_piece| domain.coeff_from_vec(h_piece)).collect();
 
         // Compute commitments to each h(X) piece
-        let h_commitments: Vec<_> =
-            h_pieces.iter().map(|h_piece| CS::commit(params, h_piece)).collect();
+        let h_commitments: Vec<_> = {
+            let _phase = context.span("quotient.commit_pieces");
+            h_pieces.iter().map(|h_piece| CS::commit(params, h_piece)).collect()
+        };
 
         // Hash each h(X) piece
         for c in h_commitments {
-            transcript.write(&c)?;
+            transcript.write(&c).map_err(Error::from)?;
         }
 
         Ok(Constructed {
-            h_pieces,
+            h_pieces: h_pieces.into_iter().map(TraceColumn::Heap).collect(),
             committed: self,
         })
     }
@@ -162,12 +216,16 @@ impl<F: WithSmallOrderMulGroup<3>> Constructed<F> {
         F: Hashable<T::Hash>,
     {
         let splitting_factor: F = x.pow_vartime([domain.n - 1]);
-        let h_poly = self
-            .h_pieces
-            .into_iter()
-            .rev()
-            .reduce(|acc, eval| acc * splitting_factor + eval)
-            .expect("H pieces should not be empty");
+        let mut pieces = self.h_pieces.into_iter().rev();
+        let mut h_poly = pieces.next().expect("H pieces should not be empty").into_owned();
+        for piece in pieces {
+            parallelize(&mut h_poly.values, |values, start| {
+                for (value, coefficient) in values.iter_mut().zip(&piece[start..]) {
+                    *value *= &splitting_factor;
+                    *value += coefficient;
+                }
+            });
+        }
 
         let random_eval = eval_polynomial(&self.committed.random_poly, x);
         transcript.write(&random_eval)?;
@@ -181,8 +239,8 @@ impl<F: WithSmallOrderMulGroup<3>> Constructed<F> {
 
 impl<F: PrimeField> Evaluated<F> {
     pub(crate) fn open(&self, x: F) -> impl Iterator<Item = ProverQuery<'_, F>> + Clone {
-        iter::empty()
-            .chain(Some(ProverQuery::new(x, &self.h_poly)))
-            .chain(Some(ProverQuery::new(x, &self.committed.random_poly)))
+        iter::empty().chain(Some(ProverQuery::new(x, &self.h_poly))).chain(Some(
+            ProverQuery::from_view(x, self.committed.random_poly.view()),
+        ))
     }
 }

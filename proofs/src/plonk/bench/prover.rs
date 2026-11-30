@@ -9,13 +9,14 @@ use rand_core::{CryptoRng, RngCore};
 use crate::{
     plonk::{
         circuit::Circuit,
+        cosets::TraceColumn,
         lookup, permutation,
         prover::{
-            compute_instances, compute_nu_poly, compute_queries, parse_advices,
+            compute_instances, compute_nu_poly, compute_queries, heap_proof_error, parse_advices,
             write_evals_to_transcript,
         },
         traces::ProverTrace,
-        trash, vanishing, Error, ProvingKey,
+        trash, vanishing, CosetStoragePolicy, Error, ProvingKey,
     },
     poly::{commitment::PolynomialCommitmentScheme, polynomial_views},
     transcript::{Hashable, Sampleable, Transcript},
@@ -107,18 +108,19 @@ where
     };
 
     let (advice, challenges) = {
+        let context = crate::config::ProverContext::default();
         group.bench_function("Parse advices", |b| {
             b.iter_batched(
                 || transcript.clone(),
                 |mut t| {
                     let _ = parse_advices::<F, CS, ConcreteCircuit, T>(
-                        params, pk, circuits, instances, &mut t, rng,
+                        params, pk, circuits, instances, &mut t, rng, &context,
                     );
                 },
                 criterion::BatchSize::LargeInput,
             )
         });
-        parse_advices(params, pk, circuits, instances, transcript, rng)?
+        parse_advices(params, pk, circuits, instances, transcript, rng, &context)?
     };
 
     // Sample theta challenge for keeping lookup columns linearly independent
@@ -221,6 +223,8 @@ where
                                 &instance_values,
                                 beta,
                                 gamma,
+                                &CosetStoragePolicy::Heap,
+                                None,
                                 rng,
                                 &mut t,
                             )
@@ -237,18 +241,24 @@ where
                 let advice_values = polynomial_views(&advice.advice_polys);
                 let fixed_values = pk.fixed_values_views();
                 let instance_values = polynomial_views(&instance.instance_values);
-                pk.vk.cs.permutation.commit(
-                    params,
-                    pk,
-                    &pk.permutation,
-                    &advice_values,
-                    &fixed_values,
-                    &instance_values,
-                    beta,
-                    gamma,
-                    rng,
-                    transcript,
-                )
+                pk.vk
+                    .cs
+                    .permutation
+                    .commit(
+                        params,
+                        pk,
+                        &pk.permutation,
+                        &advice_values,
+                        &fixed_values,
+                        &instance_values,
+                        beta,
+                        gamma,
+                        &CosetStoragePolicy::Heap,
+                        None,
+                        rng,
+                        transcript,
+                    )
+                    .map_err(heap_proof_error)
             })
             .collect::<Result<Vec<_>, _>>()?
     };
@@ -367,15 +377,17 @@ where
     // Obtain challenge for keeping all separate gates linearly independent
     let y: F = transcript.squeeze_challenge();
 
-    let (instance_polys, instance_values) =
-        instance.into_iter().map(|i| (i.instance_polys, i.instance_values)).unzip();
+    let instance_polys = instance
+        .into_iter()
+        .map(|instance| instance.instance_polys.into_iter().map(TraceColumn::Heap).collect())
+        .collect();
 
     let advice_polys = advice
         .into_iter()
         .map(|a| {
             a.advice_polys
                 .into_iter()
-                .map(|p| domain.lagrange_to_coeff(p))
+                .map(|p| crate::plonk::cosets::TraceColumn::Heap(domain.lagrange_to_coeff(p)))
                 .collect::<Vec<_>>()
         })
         .collect::<Vec<_>>();
@@ -383,7 +395,6 @@ where
     Ok(ProverTrace {
         advice_polys,
         instance_polys,
-        instance_values,
         vanishing,
         lookups,
         trashcans,
@@ -451,16 +462,19 @@ where
 
     // Construct the vanishing argument's h(X) commitments
     let vanishing = {
+        let context = crate::config::ProverContext::default();
         group.bench_function("Construct vanishing commitments", |b| {
             b.iter_batched(
                 || (transcript.clone(), h_poly.clone(), vanishing.clone()),
                 |(mut t, h, v)| {
-                    let _ = v.construct::<CS, T>(params, domain, h, &mut t, rng);
+                    let _ = v.construct::<CS, T>(params, domain, h, &mut t, rng, &context);
                 },
                 criterion::BatchSize::PerIteration,
             )
         });
-        vanishing.construct::<CS, T>(params, domain, h_poly, transcript, rng)?
+        vanishing
+            .construct::<CS, T>(params, domain, h_poly, transcript, rng, &context)
+            .map_err(heap_proof_error)?
     };
 
     let x: F = transcript.squeeze_challenge();

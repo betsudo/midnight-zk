@@ -78,10 +78,262 @@ impl<F, B> std::fmt::Debug for MmappedPolys<F, B> {
 }
 
 impl<F, B> MmappedPolys<F, B> {
+    pub(crate) fn column(&self, index: usize) -> &[F] {
+        self.polys[index].values()
+    }
+
     /// Borrow in the same concrete representation used for owned polynomials.
     pub(crate) fn views(&self) -> Vec<PolynomialView<'_, F, B>> {
         polynomial_views(&self.polys)
     }
+
+    #[cfg(all(unix, feature = "bench-trace-phases"))]
+    pub(super) fn limit_read_ahead(&self) -> io::Result<()> {
+        self.advise_reads(memmap2::Advice::Random)
+    }
+
+    #[cfg(all(unix, feature = "bench-trace-phases"))]
+    pub(super) fn advise_reads(&self, advice: memmap2::Advice) -> io::Result<()> {
+        let mut previous = None;
+        for column in &self.polys {
+            let identity = Arc::as_ptr(&column.mmap);
+            if previous != Some(identity) {
+                column.mmap.advise(advice)?;
+                previous = Some(identity);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Request-owned writable scratch backed by a reserved private spill file.
+#[cfg(feature = "bench-trace-phases")]
+pub(super) struct MappedScratch<F> {
+    mmap: memmap2::MmapMut,
+    file: std::fs::File,
+    base: *mut F,
+    elements: usize,
+}
+
+#[cfg(feature = "bench-trace-phases")]
+impl<F: Copy> MappedScratch<F> {
+    pub(super) fn new(
+        spill_dir: Option<&std::path::Path>,
+        elements: usize,
+        initial: F,
+    ) -> io::Result<Self> {
+        Self::from_indexed(spill_dir, elements, |_| initial, None)
+    }
+
+    fn from_indexed(
+        spill_dir: Option<&std::path::Path>,
+        elements: usize,
+        mut value_at: impl FnMut(usize) -> F,
+        reclaim_window: Option<std::num::NonZeroUsize>,
+    ) -> io::Result<Self> {
+        let bytes = elements
+            .checked_mul(std::mem::size_of::<F>())
+            .filter(|bytes| *bytes > 0)
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "invalid mapped scratch size")
+            })?;
+        if bytes > isize::MAX as usize {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "mapped scratch is too large",
+            ));
+        }
+        let mut file = make_tempfile(spill_dir)?;
+        reserve_spill_file(&mut file, bytes)?;
+        // SAFETY: the file is exclusively owned and has exactly `bytes` bytes.
+        #[allow(unsafe_code)]
+        let mut mmap = unsafe { memmap2::MmapOptions::new().len(bytes).map_mut(&file)? };
+        let base = mmap.as_mut_ptr().cast::<F>();
+        if !base.is_aligned() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "mapped scratch is misaligned",
+            ));
+        }
+        let window = reclaim_window.map_or(elements, std::num::NonZeroUsize::get);
+        for start in (0..elements).step_by(window) {
+            let end = start + window.min(elements - start);
+            for index in start..end {
+                // SAFETY: the mapped file covers every element. This writes
+                // each live value before any typed destination slice exists.
+                #[allow(unsafe_code)]
+                unsafe {
+                    base.add(index).write(value_at(index));
+                }
+            }
+            #[cfg(unix)]
+            if reclaim_window.is_some() {
+                let element_bytes = std::mem::size_of::<F>();
+                reclaim_spill_pages(
+                    &file,
+                    &mmap,
+                    start * element_bytes,
+                    (end - start) * element_bytes,
+                )?;
+            }
+        }
+        Ok(Self {
+            mmap,
+            file,
+            base,
+            elements,
+        })
+    }
+
+    pub(super) fn values_mut(&mut self) -> &mut [F] {
+        // SAFETY: checked bounds and alignment cover exactly the live values
+        // written at construction. The unique borrow prevents aliasing.
+        #[allow(unsafe_code)]
+        unsafe {
+            std::slice::from_raw_parts_mut(self.base, self.elements)
+        }
+    }
+
+    #[cfg(unix)]
+    pub(super) fn reclaim_written_window(&mut self, start: usize, end: usize) -> io::Result<()> {
+        assert!(start <= end && end <= self.elements);
+        let element_bytes = std::mem::size_of::<F>();
+        reclaim_spill_pages(
+            &self.file,
+            &self.mmap,
+            start * element_bytes,
+            (end - start) * element_bytes,
+        )
+    }
+
+    fn into_mapped_column<B>(self) -> io::Result<MappedPolynomial<F, B>> {
+        #[cfg(unix)]
+        if std::env::var("MIDNIGHT_BENCH_RECLAIM_SPILL_PAGES").as_deref() == Ok("1") {
+            reclaim_spill_pages(
+                &self.file,
+                &self.mmap,
+                0,
+                self.elements * std::mem::size_of::<F>(),
+            )?;
+        } else {
+            self.mmap.flush()?;
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = &self.file;
+            self.mmap.flush()?;
+        }
+        Ok(MappedPolynomial {
+            mmap: Arc::new(self.mmap.make_read_only()?),
+            offset: 0,
+            len: self.elements,
+            _marker: PhantomData,
+        })
+    }
+}
+
+#[cfg(all(unix, feature = "bench-trace-phases"))]
+#[derive(Clone, Copy)]
+pub(super) enum SegmentedResidueStorage {
+    Spill,
+    Heap,
+}
+
+#[cfg(all(unix, feature = "bench-trace-phases"))]
+pub(super) fn spill_segmented_cosets<F, P>(
+    spill_dir: Option<&std::path::Path>,
+    inputs: &[P],
+    domain: &crate::poly::EvaluationDomain<F>,
+    residue_storage: SegmentedResidueStorage,
+) -> io::Result<MmappedPolys<F, crate::poly::ExtendedLagrangeCoeff>>
+where
+    F: ff::WithSmallOrderMulGroup<3>,
+    P: PolynomialRead<F, Basis = crate::poly::Coeff>,
+{
+    let base_len = 1usize << domain.k();
+    let extended_len = domain.extended_len();
+    let residue_count = extended_len / base_len;
+    let element_bytes = std::num::NonZeroUsize::new(std::mem::size_of::<F>())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "empty coset element"))?
+        .get();
+    let mmap_bytes = extended_len
+        .checked_mul(element_bytes)
+        .and_then(|bytes| bytes.checked_mul(inputs.len()))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "coset spill size overflows"))?;
+    let window = std::num::NonZeroUsize::new((8 * 1024 * 1024 / element_bytes).max(1));
+    let mut polys = Vec::with_capacity(inputs.len());
+    let interleave = |views: &[PolynomialView<'_, F, crate::poly::ExtendedLagrangeCoeff>]| {
+        MappedScratch::from_indexed(
+            spill_dir,
+            extended_len,
+            |index| views[index % residue_count][index / residue_count],
+            window,
+        )?
+        .into_mapped_column()
+    };
+    for input in inputs {
+        let coefficients = input.values();
+        let transforms =
+            (0..residue_count).map(|residue| domain.extended_coset_residue(coefficients, residue));
+        let column = match residue_storage {
+            SegmentedResidueStorage::Spill => {
+                let residues = spill_iter_to_disk(spill_dir, transforms, residue_count, base_len)?;
+                interleave(&residues.views())?
+            }
+            SegmentedResidueStorage::Heap => {
+                // Retain only the current column's residues. Interleaving writes
+                // the final mapping once, with the same bounded reclaim window.
+                let residues: Vec<_> = transforms.collect();
+                interleave(&polynomial_views(&residues))?
+            }
+        };
+        polys.push(column);
+    }
+    if std::env::var("MIDNIGHT_BENCH_TRACE_SPILL_BYTES").as_deref() == Ok("1") {
+        eprintln!("Midnight spill file: bytes={mmap_bytes}");
+    }
+    Ok(MmappedPolys { polys, mmap_bytes })
+}
+
+/// Build one extended coset at a time directly in its final spill mapping.
+#[cfg(feature = "bench-trace-phases")]
+pub(super) fn spill_transform_into<F, P, T>(
+    spill_dir: Option<&std::path::Path>,
+    inputs: &[P],
+    base_elements: usize,
+    elements: usize,
+    zero: F,
+    transform: T,
+) -> io::Result<MmappedPolys<F, crate::poly::ExtendedLagrangeCoeff>>
+where
+    F: Copy,
+    P: PolynomialRead<F, Basis = crate::poly::Coeff>,
+    T: Fn(&mut [F]),
+{
+    let column_bytes = elements
+        .checked_mul(std::mem::size_of::<F>())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "coset size overflows"))?;
+    let mmap_bytes = column_bytes
+        .checked_mul(inputs.len())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "coset spill size overflows"))?;
+    let mut polys = Vec::with_capacity(inputs.len());
+    for input in inputs {
+        let coefficients = input.values();
+        if coefficients.len() != base_elements || base_elements > elements {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "coset coefficient length does not match domain",
+            ));
+        }
+        let mut scratch = MappedScratch::new(spill_dir, elements, zero)?;
+        scratch.values_mut()[..base_elements].copy_from_slice(coefficients);
+        transform(scratch.values_mut());
+        polys.push(scratch.into_mapped_column()?);
+    }
+    if std::env::var("MIDNIGHT_BENCH_TRACE_SPILL_BYTES").as_deref() == Ok("1") {
+        eprintln!("Midnight spill file: bytes={mmap_bytes}");
+    }
+    Ok(MmappedPolys { polys, mmap_bytes })
 }
 
 /// Open an anonymous temporary file in the caller-selected directory.
@@ -164,6 +416,30 @@ fn reserve_spill_file(file: &mut std::fs::File, total_bytes: usize) -> io::Resul
         let allocation_len = libc::off_t::try_from(total_bytes).map_err(|_| {
             io::Error::new(io::ErrorKind::InvalidInput, "spill is too large for off_t")
         })?;
+        #[cfg(all(target_os = "android", feature = "bench-trace-phases"))]
+        if let Ok(reserve) = std::env::var("MIDNIGHT_BENCH_MIN_FREE_STORAGE_BYTES") {
+            let reserve = reserve.parse::<u64>().map_err(io::Error::other)?;
+            let mut volume = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+            // SAFETY: the open spill file supplies a valid descriptor and
+            // fstatvfs initializes the writable struct on success.
+            #[allow(unsafe_code)]
+            let volume = unsafe {
+                if libc::fstatvfs(file.as_raw_fd(), volume.as_mut_ptr()) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                volume.assume_init()
+            };
+            let available = u64::from(volume.f_bavail).saturating_mul(volume.f_frsize);
+            if available.saturating_sub(file_len) < reserve {
+                eprintln!(
+                    "midnight_bench_storage_guard=available:{available},requested:{file_len},reserve:{reserve}"
+                );
+                return Err(io::Error::new(
+                    io::ErrorKind::StorageFull,
+                    "prover spill allocation would cross the free-storage floor",
+                ));
+            }
+        }
         // SAFETY: `file` owns a valid descriptor and the offset/length are
         // checked representations. `posix_fallocate` does not access Rust
         // memory and returns an errno value directly.
@@ -272,6 +548,64 @@ where
     F: Copy,
     I: IntoIterator<Item = Polynomial<F, B>>,
 {
+    spill_try_iter_to_disk(spill_dir, polys.into_iter().map(Ok), n_polys, n_per_poly)
+}
+
+#[cfg(all(unix, feature = "bench-trace-phases"))]
+fn reclaim_spill_pages(
+    file: &std::fs::File,
+    mmap: &memmap2::MmapMut,
+    byte_offset: usize,
+    byte_len: usize,
+) -> io::Result<()> {
+    mmap.flush_range(byte_offset, byte_len)?;
+    // SAFETY: this is a checked, flushed range of an exclusive shared file
+    // mapping. The writer has finished with the range and no slices or typed
+    // views into the mapping exist. A later fault reads the same file bytes.
+    #[allow(unsafe_code)]
+    let result = unsafe {
+        mmap.unchecked_advise_range(memmap2::UncheckedAdvice::DontNeed, byte_offset, byte_len)
+    };
+    if let Err(error) = result {
+        tracing::debug!(%error, "spill mapping release hint was declined");
+        return Ok(());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use std::os::fd::AsRawFd;
+
+        if let (Ok(offset), Ok(len)) = (
+            libc::off_t::try_from(byte_offset),
+            libc::off_t::try_from(byte_len),
+        ) {
+            // SAFETY: the descriptor is live and the range has already been
+            // flushed. Reclaim is advisory and can be declined.
+            #[allow(unsafe_code)]
+            let result = unsafe {
+                libc::posix_fadvise(file.as_raw_fd(), offset, len, libc::POSIX_FADV_DONTNEED)
+            };
+            if result != 0 {
+                tracing::debug!(result, "spill page-cache release hint was declined");
+            }
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let _ = file;
+    Ok(())
+}
+
+/// Map columns produced one at a time by a fallible decoder.
+pub(crate) fn spill_try_iter_to_disk<F, B, I>(
+    spill_dir: Option<&std::path::Path>,
+    polys: I,
+    n_polys: usize,
+    n_per_poly: usize,
+) -> io::Result<MmappedPolys<F, B>>
+where
+    F: Copy,
+    I: IntoIterator<Item = io::Result<Polynomial<F, B>>>,
+{
     let elem_size = std::mem::size_of::<F>();
     if elem_size == 0 || n_per_poly == 0 {
         return Err(io::Error::new(
@@ -306,16 +640,33 @@ where
     // SAFETY: the file is exclusively owned and has exactly `total_bytes`.
     #[allow(unsafe_code)]
     let mut mmap = unsafe { memmap2::MmapOptions::new().len(total_bytes).map_mut(&tmp)? };
-    let base_ptr = mmap.as_mut_ptr() as *mut F;
-    if (base_ptr as usize) % std::mem::align_of::<F>() != 0 {
+    let base_ptr = mmap.as_mut_ptr().cast::<F>();
+    if !base_ptr.is_aligned() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "spill mapping is misaligned for polynomial elements",
         ));
     }
+    #[cfg(all(unix, feature = "bench-trace-phases"))]
+    let reclaim_pages = std::env::var("MIDNIGHT_BENCH_RECLAIM_SPILL_PAGES").as_deref() == Ok("1");
 
+    #[cfg(all(unix, feature = "bench-trace-phases"))]
+    let write_window = if reclaim_pages
+        && std::env::var("MIDNIGHT_BENCH_CHUNK_SPILL_WRITES").as_deref() == Ok("1")
+    {
+        // Bound the dirty portion of the shared mapping while the transformed
+        // polynomial is still live on the heap.
+        (16 * 1024 * 1024 / elem_size).max(1)
+    } else {
+        n_per_poly
+    };
+    #[cfg(not(all(unix, feature = "bench-trace-phases")))]
+    let write_window = n_per_poly;
+
+    let bytes_per_poly = n_per_poly * elem_size;
     let mut written_polys = 0usize;
     for (poly_index, poly) in iter.by_ref().enumerate() {
+        let poly = poly?;
         // The declared count is checked on both sides of the loop. Reject
         // overproduction before pointer arithmetic and underproduction below.
         if poly_index >= n_polys {
@@ -334,14 +685,20 @@ where
                 ),
             ));
         }
-        let start = poly_index * n_per_poly;
-        for (index, value) in poly.values.iter().copied().enumerate() {
-            // SAFETY: the checked declared count fixed the mapping length; both
-            // indices are checked above. `F: Copy` has no destructor, and this
-            // writes a live value instead of reinterpreting serialized bytes.
-            #[allow(unsafe_code)]
-            unsafe {
-                base_ptr.add(start + index).write(value);
+        for (window_index, values) in poly.values.chunks(write_window).enumerate() {
+            let start = poly_index * n_per_poly + window_index * write_window;
+            for (index, value) in values.iter().copied().enumerate() {
+                // SAFETY: the checked declared count fixed the mapping length.
+                // The window is within the checked column length, and this
+                // copies an initialized value into the exclusively owned map.
+                #[allow(unsafe_code)]
+                unsafe {
+                    base_ptr.add(start + index).write(value);
+                }
+            }
+            #[cfg(all(unix, feature = "bench-trace-phases"))]
+            if reclaim_pages {
+                reclaim_spill_pages(&tmp, &mmap, start * elem_size, values.len() * elem_size)?;
             }
         }
         written_polys += 1;
@@ -355,7 +712,7 @@ where
 
     mmap.flush()?;
     let mmap_arc = Arc::new(mmap.make_read_only()?);
-    #[cfg(feature = "bench-internal")]
+    #[cfg(any(feature = "bench-internal", feature = "bench-trace-phases"))]
     if matches!(
         std::env::var("MIDNIGHT_BENCH_TRACE_SPILL_BYTES").as_deref(),
         Ok("1") | Ok("true")
@@ -365,7 +722,7 @@ where
     let polys_view = (0..n_polys)
         .map(|index| MappedPolynomial {
             mmap: Arc::clone(&mmap_arc),
-            offset: index * n_per_poly * elem_size,
+            offset: index * bytes_per_poly,
             len: n_per_poly,
             _marker: PhantomData,
         })
@@ -434,6 +791,68 @@ mod test {
 
     use super::*;
     use crate::poly::LagrangeCoeff;
+
+    #[cfg(all(unix, feature = "bench-trace-phases"))]
+    #[test]
+    fn segmented_cosets_preserve_extended_domain_order() {
+        for degree in [2, 4, 8] {
+            let domain = crate::poly::EvaluationDomain::<Fp>::new(degree, 5);
+            let inputs: Vec<_> = (1..=2u64)
+                .map(|column| {
+                    domain.coeff_from_vec(
+                        (0..32).map(|row| Fp::from(column * row + row * row)).collect(),
+                    )
+                })
+                .collect();
+            for residue_storage in [
+                SegmentedResidueStorage::Spill,
+                SegmentedResidueStorage::Heap,
+            ] {
+                let actual =
+                    spill_segmented_cosets(None, &inputs, &domain, residue_storage).unwrap();
+                for (index, input) in inputs.iter().enumerate() {
+                    let expected = domain.coeff_to_extended(input.clone());
+                    assert_eq!(actual.column(index), &expected[..]);
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "bench-trace-phases")]
+    #[test]
+    fn mapped_scratch_retains_initialized_and_mutated_values() {
+        let initial = Fp::from(7);
+        let mut scratch = MappedScratch::new(None, 8192, initial).unwrap();
+        assert!(scratch.values_mut().iter().all(|value| *value == initial));
+        scratch.values_mut()[4097] = Fp::from(21);
+        assert_eq!(scratch.values_mut()[4097], Fp::from(21));
+        assert_eq!(scratch.values_mut()[4096], initial);
+    }
+
+    #[cfg(feature = "bench-trace-phases")]
+    #[test]
+    fn direct_coset_transforms_match_heap_across_columns() {
+        let domain = crate::poly::EvaluationDomain::<Fp>::new(4, 5);
+        let inputs = [
+            domain.coeff_from_vec((0u64..32).map(Fp::from).collect()),
+            domain.coeff_from_vec((32u64..64).map(Fp::from).collect()),
+        ];
+        let mapped = spill_transform_into(
+            None,
+            &inputs,
+            32,
+            domain.extended_len(),
+            Fp::from(0),
+            |values| domain.transform_padded_coefficients(values),
+        )
+        .unwrap();
+        for (index, input) in inputs.into_iter().enumerate() {
+            assert_eq!(
+                mapped.column(index),
+                domain.coeff_to_extended(input).values(),
+            );
+        }
+    }
 
     fn poly(vals: &[u64]) -> Polynomial<Fp, LagrangeCoeff> {
         Polynomial {
