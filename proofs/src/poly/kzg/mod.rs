@@ -148,18 +148,14 @@ where
         let bounded_opening = std::env::var("MIDNIGHT_BENCH_BOUNDED_OPENING").as_deref() == Ok("1");
         #[cfg(not(feature = "bench-trace-phases"))]
         let bounded_opening = false;
-        let (q_polys, point_sets) = if bounded_opening {
-            let mut ordered: Vec<_> = point_sets.into_iter().zip(q_polys).enumerate().collect();
-            ordered.sort_by_key(|(index, (points, _))| (points.len(), *index));
-            ordered.into_iter().map(|(_, (points, poly))| (poly, points)).unzip()
-        } else {
-            let mut order: Vec<usize> = (0..point_sets.len()).collect();
-            assert!(!order.is_empty(), "opening needs at least one query");
-            order.sort_by_key(|&i| (point_sets[i].len(), i));
-            let q_polys: Vec<_> = order.iter().map(|&i| q_polys[i].clone()).collect();
-            let point_sets: Vec<_> = order.iter().map(|&i| point_sets[i].clone()).collect();
-            (q_polys, point_sets)
-        };
+        assert!(
+            bounded_opening || !point_sets.is_empty(),
+            "opening needs at least one query"
+        );
+        let mut ordered: Vec<_> = point_sets.into_iter().zip(q_polys).enumerate().collect();
+        ordered.sort_by_key(|(index, (points, _))| (points.len(), *index));
+        let (q_polys, point_sets): (Vec<_>, Vec<_>) =
+            ordered.into_iter().map(|(_, (points, poly))| (poly, points)).unzip();
 
         let mut f_poly = Polynomial {
             values: vec![E::Fr::ZERO; 1 << params.max_k() as usize],
