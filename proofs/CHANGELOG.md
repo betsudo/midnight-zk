@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 * Add published-source SRS format coverage and native storage policy tests.
 
 ### Changed
+* Derive the KZG witness quotient in its owned buffer and skip the evaluation used only to adjust the discarded remainder.
 * Move KZG opening polynomials when sorting their point sets by cardinality.
 * Accumulate weighted KZG opening quotients directly from their input coefficients, avoiding full-domain temporary polynomials during synthetic division.
 * Fold owned KZG opening polynomials in place after writing their evaluations, avoiding full-domain clones in the final combination.
