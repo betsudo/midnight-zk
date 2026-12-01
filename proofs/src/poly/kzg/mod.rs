@@ -11,6 +11,9 @@ use std::marker::PhantomData;
 
 use midnight_curves::pairing::Engine;
 
+#[cfg(all(feature = "native-memory", not(target_family = "wasm")))]
+pub mod authenticated_srs;
+
 /// Storage backing for SRS bases (owned `Vec` vs mmap view).
 pub(crate) mod bases;
 /// Multiscalar multiplication engines
