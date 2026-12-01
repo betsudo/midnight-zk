@@ -963,10 +963,12 @@ fn compute_nu_poly_with_policy<F: WithSmallOrderMulGroup<3>, CS: PolynomialCommi
     } else {
         None
     };
-    let defer_permutation_key = cfg!(feature = "bench-trace-phases")
-        && advice_polys.len() == 1
-        && policy.should_spill_at(k)
-        && std::env::var("MIDNIGHT_BENCH_DEFER_PERMUTATION_KEY_COSETS").as_deref() == Ok("1");
+    let single_spilled_instance = advice_polys.len() == 1 && policy.should_spill_at(k);
+    let permutation_key_by_set = single_spilled_instance && context.permutation_key_cosets_by_set();
+    let defer_permutation_key = permutation_key_by_set
+        || (single_spilled_instance
+            && cfg!(feature = "bench-trace-phases")
+            && std::env::var("MIDNIGHT_BENCH_DEFER_PERMUTATION_KEY_COSETS").as_deref() == Ok("1"));
     let built_permutation_cosets = if !defer_permutation_key
         && (policy.should_spill_at(k) || pk.permutation.cosets.is_empty())
     {
@@ -992,6 +994,7 @@ fn compute_nu_poly_with_policy<F: WithSmallOrderMulGroup<3>, CS: PolynomialCommi
         PermutationKeyCosets::Deferred {
             coefficients: &permutation_coefficients,
             storage: policy,
+            by_set: permutation_key_by_set,
         }
     } else {
         permutation_views = if let Some(cosets) = &built_permutation_cosets {

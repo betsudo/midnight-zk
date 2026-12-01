@@ -105,6 +105,7 @@ pub struct ProverContext {
     pub config: ProverConfig,
     pub(crate) cancel: Option<CancelToken>,
     profiler: Option<ProverProfiler>,
+    permutation_key_cosets_by_set: bool,
 }
 
 impl ProverContext {
@@ -114,6 +115,7 @@ impl ProverContext {
             config: config.into(),
             cancel: None,
             profiler: None,
+            permutation_key_cosets_by_set: false,
         }
     }
 
@@ -127,6 +129,18 @@ impl ProverContext {
     pub fn with_profiler(mut self, profiler: ProverProfiler) -> Self {
         self.profiler = Some(profiler);
         self
+    }
+
+    /// Spill permutation-key cosets one set at a time for a single-instance
+    /// proof when the storage policy enables spilling at the circuit's k.
+    /// This limits how much extended key backing is live at once.
+    pub fn with_permutation_key_cosets_by_set(mut self) -> Self {
+        self.permutation_key_cosets_by_set = true;
+        self
+    }
+
+    pub(crate) fn permutation_key_cosets_by_set(&self) -> bool {
+        self.permutation_key_cosets_by_set
     }
 
     /// Enter a phase when this request has profiling enabled.
