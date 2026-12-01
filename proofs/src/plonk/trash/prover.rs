@@ -2,10 +2,10 @@ use ff::{FromUniformBytes, PrimeField, WithSmallOrderMulGroup};
 
 use super::{super::Error, Argument};
 use crate::{
-    plonk::{cosets::TraceColumn, evaluation::evaluate, CosetStoragePolicy},
+    plonk::{CosetStoragePolicy, ProveWithPolicyError, cosets::TraceColumn, evaluation::evaluate},
     poly::{
-        commitment::PolynomialCommitmentScheme, Coeff, EvaluationDomain, LagrangeCoeff,
-        PolynomialView, ProverQuery,
+        Coeff, EvaluationDomain, LagrangeCoeff, PolynomialView, ProverQuery,
+        commitment::PolynomialCommitmentScheme,
     },
     transcript::{Hashable, Transcript},
     utils::arithmetic::eval_polynomial,
@@ -31,7 +31,7 @@ impl<F: WithSmallOrderMulGroup<3> + Ord> Argument<F> {
         instance_values: &'a [PolynomialView<'a, F, LagrangeCoeff>],
         challenges: &'a [F],
         transcript: &mut T,
-    ) -> Result<Committed<F>, Error>
+    ) -> Result<Committed<F>, ProveWithPolicyError>
     where
         F: FromUniformBytes<64>,
         CS: PolynomialCommitmentScheme<F>,
@@ -56,11 +56,11 @@ impl<F: WithSmallOrderMulGroup<3> + Ord> Argument<F> {
                 acc * trash_challenge + &expression
             });
 
-        let trash_commitment = CS::commit_lagrange(params, &compressed_expression);
+        let trash_commitment = CS::try_commit_lagrange(params, &compressed_expression)?;
         let trash_poly = domain.lagrange_to_coeff(compressed_expression);
 
         // Hash permuted input commitment
-        transcript.write(&trash_commitment)?;
+        transcript.write(&trash_commitment).map_err(Error::from)?;
 
         Ok(Committed {
             trash_poly: TraceColumn::Heap(trash_poly),

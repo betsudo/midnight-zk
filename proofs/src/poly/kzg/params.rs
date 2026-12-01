@@ -87,7 +87,7 @@ where
     /// Internal hot-path accessor — `commit_lagrange` calls this rather
     /// than touching the field directly so the lazy-init contract is
     /// honoured uniformly.
-    pub(crate) fn g_lagrange_slice(&self) -> &[E::G1] {
+    pub(crate) fn lagrange_basis(&self) -> &BasesStorage<E::G1> {
         // `&self.g` derefs to `&[E::G1]`; `g_to_lagrange` accepts a
         // slice. Wrap the produced `Vec` back into `BasesStorage`
         // so the lock's value type stays uniform.
@@ -95,6 +95,10 @@ where
             let k = self.g.len().ilog2();
             BasesStorage::owned(g_to_lagrange(&self.g, k))
         })
+    }
+
+    pub(crate) fn g_lagrange_slice(&self) -> &[E::G1] {
+        self.lagrange_basis()
     }
 
     /// Release the cached Lagrange-basis SRS so the prover footprint
@@ -107,7 +111,9 @@ where
     /// inverse-NTT over a 2^k domain (≈ tens-of-ms range on M-class
     /// silicon at k=14, scaling near-linearly).
     pub fn drop_lazy_bases(&mut self) {
-        self.g_lagrange = OnceLock::new();
+        if !self.g.is_authenticated() {
+            self.g_lagrange = OnceLock::new();
+        }
     }
 
     /// Downsize the current parameters to match a smaller `k`.
@@ -207,6 +213,9 @@ where
 
     /// Returns the committed lagrange polynomials of these KZG params.
     ///
+    /// Panics for authenticated companions, which expose the basis through
+    /// the fallible commitment API rather than a contiguous slice.
+    ///
     /// Lazily materialises the basis if it has not been computed yet
     /// (or was released via [`drop_lazy_bases`](Self::drop_lazy_bases)).
     pub fn g_lagrange(&self) -> &[E::G1] {
@@ -235,6 +244,12 @@ where
         E::G1: Curve + ProcessedSerdeObject,
         E::G2: Curve + ProcessedSerdeObject,
     {
+        if self.g.is_authenticated() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "authenticated SRS serialization",
+            ));
+        }
         writer.write_all(&self.g.len().ilog2().to_le_bytes())?;
         for el in self.g.iter() {
             el.write(writer, format)?;
@@ -621,6 +636,65 @@ where
         Ok(layout.k)
     }
 
+    /// Open the exact-domain native SRS without mapping the source.
+    ///
+    /// Read and authenticate with the fallible commitment and proving APIs.
+    /// These parameters require a companion with both bases and keep that
+    /// domain for their lifetime. Generate the pinned manifest for this
+    /// build from the trusted companion.
+    #[cfg(all(feature = "native-memory", not(target_family = "wasm")))]
+    pub fn read_authenticated_companion(
+        mut reader: super::authenticated_srs::AuthenticatedSrsReader,
+        expected_k: u32,
+    ) -> io::Result<Self>
+    where
+        E::G1: crate::poly::kzg::bases::PlainBytes,
+        E::G2: ProcessedSerdeObject,
+    {
+        use std::sync::{Arc, Mutex};
+
+        use io::{Read, Seek, SeekFrom};
+        let file_len = usize::try_from(reader.seek(SeekFrom::End(0))?)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "companion too large"))?;
+        reader.seek(SeekFrom::Start(0))?;
+        let mut header = [0; COMPANION_HEADER_LEN];
+        reader.read_exact(&mut header)?;
+        let layout = Self::companion_layout(&header, file_len, 0)?;
+        if layout.k != expected_k {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "wrong authenticated SRS domain",
+            ));
+        }
+        let lagrange = layout.lagrange.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "authenticated companion requires Lagrange basis",
+            )
+        })?;
+        let mut read_g2 = |range: std::ops::Range<usize>| {
+            reader.seek(SeekFrom::Start(range.start as u64))?;
+            Self::read_companion_g2(&mut (&mut reader).take(range.len() as u64))
+        };
+        let g2 = read_g2(layout.g2)?;
+        let s_g2 = read_g2(layout.s_g2)?;
+        let reader = Arc::new(Mutex::new(reader));
+        Ok(Self {
+            g: BasesStorage::authenticated(
+                Arc::clone(&reader),
+                layout.monomial.start,
+                layout.basis_count,
+            ),
+            g_lagrange: OnceLock::from(BasesStorage::authenticated(
+                reader,
+                lagrange.start,
+                layout.basis_count,
+            )),
+            g2,
+            s_g2,
+        })
+    }
+
     /// Reads params from a memory-mapped companion file produced by
     /// [`write_mmap_companion`](Self::write_mmap_companion).
     ///
@@ -751,6 +825,12 @@ where
         // Same sealed trait, same reason.
         E::G1: crate::poly::kzg::bases::PlainBytes,
     {
+        if self.g.is_authenticated() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "authenticated SRS serialization",
+            ));
+        }
         const G_OFFSET: u64 = 128; // 128-byte alignment for SIMD friendliness
 
         let n = self.g.len() as u64;
