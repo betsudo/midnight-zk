@@ -776,7 +776,7 @@ fn plonk_api() {
             )
             .expect("parity mapped key");
 
-            let prove_single = |proof_params: &ParamsKZG<Bls12>, by_set: bool, min_k| {
+            let prove_single = |proof_params: &ParamsKZG<Bls12>, by_set: bool, min_k| -> Result<_, ProveWithPolicyError> {
                 let storage = tempfile::tempdir().unwrap();
                 let batches = Arc::new(AtomicUsize::new(0));
                 let observed = Arc::clone(&batches);
@@ -803,8 +803,7 @@ fn plonk_api() {
                     &[&[&[instance]]],
                     &mut transcript,
                     rand_chacha::ChaCha20Rng::seed_from_u64(123),
-                )
-                .expect("deterministic single-circuit spill proof");
+                )?;
                 let bytes = transcript.finalize();
                 let mut verifier_transcript = CircuitTranscript::<State>::init_from_bytes(&bytes);
                 let guard = prepare_plonk_proof(
@@ -817,14 +816,14 @@ fn plonk_api() {
                 .expect("decode deterministic single-circuit proof");
                 guard.verify(&params.verifier_params()).expect("verify deterministic proof");
                 assert!(storage.path().read_dir().unwrap().next().is_none());
-                (bytes, batches.load(Ordering::Relaxed))
+                Ok((bytes, batches.load(Ordering::Relaxed)))
             };
 
-            let (all_sets, all_batches) = prove_single(&params, false, 0);
-            let (by_set, individual_batches) = prove_single(&params, true, 0);
-            let (below_floor, below_floor_batches) = prove_single(&params, true, K + 1);
-            let (below_floor_default, default_floor_batches) = prove_single(&params, false, K + 1);
-            let (ordinary_again, ordinary_batches) = prove_single(&params, false, 0);
+            let (all_sets, all_batches) = prove_single(&params, false, 0).expect("deterministic single-circuit spill proof");
+            let (by_set, individual_batches) = prove_single(&params, true, 0).expect("deterministic single-circuit spill proof");
+            let (below_floor, below_floor_batches) = prove_single(&params, true, K + 1).expect("deterministic single-circuit spill proof");
+            let (below_floor_default, default_floor_batches) = prove_single(&params, false, K + 1).expect("deterministic single-circuit spill proof");
+            let (ordinary_again, ordinary_batches) = prove_single(&params, false, 0).expect("deterministic single-circuit spill proof");
             assert_eq!(all_batches, 1);
             assert!(individual_batches > 1);
             assert_eq!(below_floor_batches, default_floor_batches);
@@ -856,9 +855,44 @@ fn plonk_api() {
                 ).unwrap();
                 let authenticated = ParamsKZG::<Bls12>::read_authenticated_companion(reader, K)
                     .expect("authenticated companion");
-                let (auth_proof, auth_batches) = prove_single(&authenticated, true, 0);
+                let (auth_proof, auth_batches) = prove_single(&authenticated, true, 0).expect("deterministic single-circuit spill proof");
                 assert_eq!(auth_batches, individual_batches);
                 assert!(auth_proof == by_set, "authenticated SRS preserves the verified proof bytes");
+
+                // Move both G2 records to the second manifest chunk, so
+                // opening the companion releases the G1 snapshot before a
+                // foreign writer can change the file.
+                use std::io::{Seek, SeekFrom};
+                const CHUNK_BYTES: usize = 4 * 1024 * 1024;
+                let g2_offset = u64::from_le_bytes(bytes[64..72].try_into().unwrap()) as usize;
+                let s_g2_offset = u64::from_le_bytes(bytes[80..88].try_into().unwrap()) as usize;
+                let g2_records = bytes[g2_offset..].to_vec();
+                bytes.truncate(g2_offset);
+                bytes.resize(CHUNK_BYTES, 0);
+                bytes.extend_from_slice(&g2_records);
+                bytes[64..72].copy_from_slice(&(CHUNK_BYTES as u64).to_le_bytes());
+                let new_s_g2_offset = CHUNK_BYTES + s_g2_offset - g2_offset;
+                bytes[80..88].copy_from_slice(&(new_s_g2_offset as u64).to_le_bytes());
+                let mut companion = tempfile::NamedTempFile::new().unwrap();
+                companion.write_all(&bytes).unwrap();
+                let mut manifest = b"MNSRSH01".to_vec();
+                manifest.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+                for chunk in bytes.chunks(CHUNK_BYTES) {
+                    manifest.extend_from_slice(digest(chunk).as_bytes());
+                }
+                let reader = AuthenticatedSrsReader::open(
+                    companion.reopen().unwrap(), &manifest,
+                    digest(&manifest).as_bytes().try_into().unwrap(),
+                ).unwrap();
+                let authenticated = ParamsKZG::<Bls12>::read_authenticated_companion(reader, K)
+                    .expect("authenticated companion");
+                let lagrange_offset = u64::from_le_bytes(bytes[48..56].try_into().unwrap());
+                companion.seek(SeekFrom::Start(lagrange_offset)).unwrap();
+                companion.write_all(&[bytes[lagrange_offset as usize] ^ 1]).unwrap();
+                let result = prove_single(&authenticated, true, 0);
+                assert!(matches!(result, Err(ProveWithPolicyError::Storage(error))
+                    if error.kind() == std::io::ErrorKind::InvalidData));
+
             }
 
         }
