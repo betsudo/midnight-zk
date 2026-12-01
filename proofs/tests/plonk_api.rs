@@ -757,6 +757,25 @@ fn plonk_api() {
             use midnight_proofs::plonk::{ProverPhase, ProverProfiler};
             use rand_core::SeedableRng;
 
+            // Leave only the default table value after consuming one entry
+            // per distinct lookup input. Otherwise the lookup prover's
+            // HashMap iteration can change seeded proof bytes.
+            let parity_circuit = MyCircuit {
+                lookup_table: vec![instance, a, Scalar::ZERO],
+                ..circuit.clone()
+            };
+            let empty = parity_circuit.without_witnesses();
+            let parity_vk = keygen_vk::<_, Scheme, _>(&params, &empty).expect("parity verifying key");
+            let parity_key = keygen_pk(parity_vk, &empty).expect("parity proving key");
+            let parity_key = ProvingKey::<Scalar, Scheme>::read_mapped::<_, MyCircuit<Scalar>>(
+                &mut parity_key.to_bytes(SerdeFormat::RawBytes).as_slice(),
+                SerdeFormat::RawBytes,
+                #[cfg(feature = "circuit-params")]
+                (),
+                None,
+            )
+            .expect("parity mapped key");
+
             let prove_single = |by_set: bool, min_k| {
                 let storage = tempfile::tempdir().unwrap();
                 let batches = Arc::new(AtomicUsize::new(0));
@@ -777,8 +796,8 @@ fn plonk_api() {
                 create_proof_with_context::<Scalar, Scheme, _, _>(
                     &context,
                     &params,
-                    &mapped,
-                    std::slice::from_ref(&circuit),
+                    &parity_key,
+                    std::slice::from_ref(&parity_circuit),
                     #[cfg(feature = "committed-instances")]
                     0,
                     &[&[&[instance]]],
@@ -789,7 +808,7 @@ fn plonk_api() {
                 let bytes = transcript.finalize();
                 let mut verifier_transcript = CircuitTranscript::<State>::init_from_bytes(&bytes);
                 let guard = prepare_plonk_proof(
-                    mapped.get_vk(),
+                    parity_key.get_vk(),
                     #[cfg(feature = "committed-instances")]
                     &[&[]],
                     &[&[&[instance][..]]],
