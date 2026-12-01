@@ -10,15 +10,15 @@ use group::ff::BatchInvert;
 use rand_core::{CryptoRng, RngCore};
 
 use super::{
+    CosetStoragePolicy, Error, ProveWithPolicyError, ProverContext, ProvingKey,
     circuit::{
-        sealed::{self},
         Advice, Any, Assignment, Challenge, Circuit, Column, ConstraintSystem, Fixed, FloorPlanner,
         Instance, Selector,
+        sealed::{self},
     },
-    cosets::{build_domain_cosets, build_fixed_cosets, Cosets, TraceColumn},
+    cosets::{Cosets, TraceColumn, build_domain_cosets, build_fixed_cosets},
     evaluation::{Numerator, PermutationKeyCosets},
-    lookup, permutation, vanishing, CosetStoragePolicy, Error, ProveWithPolicyError, ProverContext,
-    ProvingKey,
+    lookup, permutation, vanishing,
 };
 #[cfg(feature = "committed-instances")]
 use crate::poly::EvaluationDomain;
@@ -28,8 +28,8 @@ use crate::{
     circuit::Value,
     plonk::{traces::ProverTrace, trash},
     poly::{
-        batch_invert_rational, commitment::PolynomialCommitmentScheme, polynomial_views, Coeff,
-        LagrangeCoeff, Polynomial, PolynomialRepresentation, ProverQuery,
+        Coeff, LagrangeCoeff, Polynomial, PolynomialRepresentation, ProverQuery,
+        batch_invert_rational, commitment::PolynomialCommitmentScheme, polynomial_views,
     },
     transcript::{Hashable, Sampleable, Transcript},
     utils::{arithmetic::eval_polynomial, rational::Rational},
@@ -502,7 +502,11 @@ where
     ctx.checkpoint("finalise.queries")?;
 
     let _phase = ctx.span("finalise.multi_open");
-    CS::multi_open(params, &queries, transcript).map_err(|_| Error::ConstraintSystemFailure)?;
+    use crate::poly::commitment::MultiOpenError;
+    CS::try_multi_open(params, &queries, transcript).map_err(|error| match error {
+        MultiOpenError::Proof(_) => Error::ConstraintSystemFailure.into(),
+        MultiOpenError::Storage(error) => ProveWithPolicyError::Storage(error),
+    })?;
     Ok(())
 }
 
@@ -665,7 +669,7 @@ pub(super) fn compute_instances<F, CS, T>(
     instances: &[&[&[F]]],
     nb_committed_instances: usize,
     transcript: &mut T,
-) -> Result<Vec<InstanceSingle<F>>, Error>
+) -> Result<Vec<InstanceSingle<F>>, ProveWithPolicyError>
 where
     T: Transcript,
     CS: PolynomialCommitmentScheme<F>,
@@ -679,50 +683,56 @@ where
 {
     instances
         .iter()
-        .map(|instance| -> Result<InstanceSingle<F>, Error> {
-            let instance_values = instance
-                .iter()
-                .enumerate()
-                .map(|(i, values)| {
-                    // Committed instances go first.
-                    let is_committed_instance = i < nb_committed_instances;
-                    let mut poly = pk.vk.domain.empty_lagrange();
-                    assert_eq!(poly.len(), pk.vk.domain.n as usize);
-                    if values.len() > (poly.len() - (pk.vk.cs.blinding_factors() + 1)) {
-                        return Err(Error::InstanceTooLarge);
-                    }
-                    if !is_committed_instance {
-                        transcript.common(&F::from_u128(values.len() as u128))?;
-                    }
-
-                    for (poly_eval, value) in poly.iter_mut().zip(values.iter()) {
-                        if !is_committed_instance {
-                            transcript.common(value)?;
+        .map(
+            |instance| -> Result<InstanceSingle<F>, ProveWithPolicyError> {
+                let instance_values = instance
+                    .iter()
+                    .enumerate()
+                    .map(|(i, values)| -> Result<_, ProveWithPolicyError> {
+                        // Committed instances go first.
+                        let is_committed_instance = i < nb_committed_instances;
+                        let mut poly = pk.vk.domain.empty_lagrange();
+                        assert_eq!(poly.len(), pk.vk.domain.n as usize);
+                        if values.len() > (poly.len() - (pk.vk.cs.blinding_factors() + 1)) {
+                            return Err(Error::InstanceTooLarge.into());
                         }
-                        *poly_eval = *value;
-                    }
+                        if !is_committed_instance {
+                            transcript
+                                .common(&F::from_u128(values.len() as u128))
+                                .map_err(Error::from)?;
+                        }
 
-                    if is_committed_instance {
-                        transcript.common(&CS::commit_lagrange(params, &poly))?;
-                    }
+                        for (poly_eval, value) in poly.iter_mut().zip(values.iter()) {
+                            if !is_committed_instance {
+                                transcript.common(value).map_err(Error::from)?;
+                            }
+                            *poly_eval = *value;
+                        }
 
-                    Ok(poly)
+                        if is_committed_instance {
+                            transcript
+                                .common(&CS::try_commit_lagrange(params, &poly)?)
+                                .map_err(Error::from)?;
+                        }
+
+                        Ok(poly)
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+
+                let instance_polys: Vec<_> = instance_values
+                    .iter()
+                    .map(|poly| {
+                        let lagrange_vec = pk.vk.domain.lagrange_from_vec(poly.to_vec());
+                        pk.vk.domain.lagrange_to_coeff(lagrange_vec)
+                    })
+                    .collect();
+
+                Ok(InstanceSingle {
+                    instance_values,
+                    instance_polys,
                 })
-                .collect::<Result<Vec<_>, _>>()?;
-
-            let instance_polys: Vec<_> = instance_values
-                .iter()
-                .map(|poly| {
-                    let lagrange_vec = pk.vk.domain.lagrange_from_vec(poly.to_vec());
-                    pk.vk.domain.lagrange_to_coeff(lagrange_vec)
-                })
-                .collect();
-
-            Ok(InstanceSingle {
-                instance_values,
-                instance_polys,
-            })
-        })
+            },
+        )
         .collect::<Result<Vec<_>, _>>()
 }
 
@@ -735,7 +745,7 @@ pub(super) fn parse_advices<F, CS, ConcreteCircuit, T>(
     transcript: &mut T,
     rng: &mut (impl RngCore + CryptoRng),
     ctx: &ProverContext,
-) -> Result<(Vec<AdviceSingle<F, LagrangeCoeff>>, Vec<F>), Error>
+) -> Result<(Vec<AdviceSingle<F, LagrangeCoeff>>, Vec<F>), ProveWithPolicyError>
 where
     F: WithSmallOrderMulGroup<3> + Sampleable<T::Hash>,
     CS: PolynomialCommitmentScheme<F>,
@@ -874,11 +884,14 @@ where
 
             let advice_commitments: Vec<_> = {
                 let _phase = ctx.span("trace.advice_commitments");
-                advice_values.iter().map(|poly| CS::commit_lagrange(params, poly)).collect()
+                advice_values
+                    .iter()
+                    .map(|poly| CS::try_commit_lagrange(params, poly))
+                    .collect::<std::io::Result<_>>()?
             };
 
             for commitment in &advice_commitments {
-                transcript.write(commitment)?;
+                transcript.write(commitment).map_err(Error::from)?;
             }
             for (column_index, advice_values) in column_indices.iter().zip(advice_values) {
                 advice.advice_polys[*column_index] = advice_values;
@@ -1372,7 +1385,7 @@ fn test_create_proof() {
     use crate::{
         circuit::SimpleFloorPlanner,
         plonk::{keygen_pk, keygen_vk_with_k},
-        poly::kzg::{params::ParamsKZG, KZGCommitmentScheme},
+        poly::kzg::{KZGCommitmentScheme, params::ParamsKZG},
         transcript::CircuitTranscript,
     };
 
@@ -1505,7 +1518,7 @@ pub fn benchmark_memory_probe(k: u8, operation: &str, bounded: bool) -> Result<S
         _ => {
             return Err(Error::Synthesis(
                 "unsupported memory probe operation".into(),
-            ))
+            ));
         }
     };
     let mut digest = blake2b_simd::Params::new().hash_length(32).to_state();

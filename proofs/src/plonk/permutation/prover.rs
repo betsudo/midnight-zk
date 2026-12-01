@@ -7,11 +7,11 @@ use rand_core::{CryptoRng, RngCore};
 use super::{super::circuit::Any, Argument, ProvingKey};
 use crate::{
     plonk::{
-        self, cosets::TraceColumn, CosetStoragePolicy, Error, ProveWithPolicyError, ProverContext,
+        self, CosetStoragePolicy, Error, ProveWithPolicyError, ProverContext, cosets::TraceColumn,
     },
     poly::{
-        commitment::PolynomialCommitmentScheme, Coeff, LagrangeCoeff, PolynomialView, ProverQuery,
-        Rotation,
+        Coeff, LagrangeCoeff, PolynomialView, ProverQuery, Rotation,
+        commitment::PolynomialCommitmentScheme,
     },
     transcript::{Hashable, Transcript},
     utils::arithmetic::{eval_polynomial, parallelize},
@@ -184,7 +184,7 @@ impl Argument {
 
             let permutation_product_commitment = {
                 let _span = context.map(|context| context.span("permutation.msm"));
-                CS::commit_lagrange(params, &z)
+                CS::try_commit_lagrange(params, &z)?
             };
             let permutation_product_poly = {
                 let _span = context.map(|context| context.span("permutation.ifft"));
