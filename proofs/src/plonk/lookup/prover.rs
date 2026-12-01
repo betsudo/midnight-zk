@@ -5,14 +5,14 @@ use group::ff::BatchInvert;
 use rand_core::{CryptoRng, RngCore};
 
 use super::{
-    super::{circuit::Expression, Error, ProvingKey},
+    super::{Error, ProvingKey, circuit::Expression},
     Argument,
 };
 use crate::{
-    plonk::{cosets::TraceColumn, evaluation::evaluate, CosetStoragePolicy},
+    plonk::{CosetStoragePolicy, ProveWithPolicyError, cosets::TraceColumn, evaluation::evaluate},
     poly::{
-        commitment::PolynomialCommitmentScheme, Coeff, EvaluationDomain, LagrangeCoeff, Polynomial,
-        PolynomialView, ProverQuery, Rotation,
+        Coeff, EvaluationDomain, LagrangeCoeff, Polynomial, PolynomialView, ProverQuery, Rotation,
+        commitment::PolynomialCommitmentScheme,
     },
     transcript::{Hashable, Transcript},
     utils::arithmetic::{eval_polynomial, parallelize},
@@ -72,7 +72,7 @@ impl<F: WithSmallOrderMulGroup<3> + Ord + Hash> Argument<F> {
         challenges: &'a [F],
         rng: &mut impl RngCore,
         transcript: &mut T,
-    ) -> Result<Permuted<F>, Error>
+    ) -> Result<Permuted<F>, ProveWithPolicyError>
     where
         F: FromUniformBytes<64>,
         CS::Commitment: Hashable<T::Hash>,
@@ -114,25 +114,25 @@ impl<F: WithSmallOrderMulGroup<3> + Ord + Hash> Argument<F> {
         )?;
 
         // Closure to construct commitment to vector of values
-        let commit_values = |values: &Polynomial<F, LagrangeCoeff>| {
+        let commit_values = |values: &Polynomial<F, LagrangeCoeff>| -> std::io::Result<_> {
             let poly = pk.vk.domain.lagrange_to_coeff(values.clone());
-            let commitment = CS::commit_lagrange(params, values);
-            (poly, commitment)
+            let commitment = CS::try_commit_lagrange(params, values)?;
+            Ok((poly, commitment))
         };
 
         // Commit to permuted input expression
         let (permuted_input_poly, permuted_input_commitment) =
-            commit_values(&permuted_input_expression);
+            commit_values(&permuted_input_expression)?;
 
         // Commit to permuted table expression
         let (permuted_table_poly, permuted_table_commitment) =
-            commit_values(&permuted_table_expression);
+            commit_values(&permuted_table_expression)?;
 
         // Hash permuted input commitment
-        transcript.write(&permuted_input_commitment)?;
+        transcript.write(&permuted_input_commitment).map_err(Error::from)?;
 
         // Hash permuted table commitment
-        transcript.write(&permuted_table_commitment)?;
+        transcript.write(&permuted_table_commitment).map_err(Error::from)?;
 
         Ok(Permuted {
             compressed_input_expression: TraceColumn::Heap(compressed_input_expression),
@@ -160,7 +160,7 @@ impl<F: WithSmallOrderMulGroup<3>> Permuted<F> {
         gamma: F,
         rng: &mut (impl RngCore + CryptoRng),
         transcript: &mut T,
-    ) -> Result<Committed<F>, Error>
+    ) -> Result<Committed<F>, ProveWithPolicyError>
     where
         F: WithSmallOrderMulGroup<3> + FromUniformBytes<64>,
         CS::Commitment: Hashable<T::Hash>,
@@ -297,11 +297,11 @@ impl<F: WithSmallOrderMulGroup<3>> Permuted<F> {
             assert_eq!(z[u], F::ONE);
         }
 
-        let product_commitment = CS::commit_lagrange(params, &z);
+        let product_commitment = CS::try_commit_lagrange(params, &z)?;
         let z = pk.vk.domain.lagrange_to_coeff(z);
 
         // Hash product commitment
-        transcript.write(&product_commitment)?;
+        transcript.write(&product_commitment).map_err(Error::from)?;
 
         Ok(Committed::<F> {
             permuted_input_poly: self.permuted_input_poly,

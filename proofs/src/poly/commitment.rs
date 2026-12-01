@@ -1,11 +1,11 @@
 //! Trait for a commitment scheme
 use core::ops::{Add, Mul};
-use std::{fmt::Debug, hash::Hash};
+use std::{fmt::Debug, hash::Hash, io};
 
 use ff::{FromUniformBytes, PrimeField};
 
 use crate::{
-    plonk::{k_from_circuit, Circuit},
+    plonk::{Circuit, k_from_circuit},
     poly::{Coeff, Error, LagrangeCoeff, Polynomial, ProverQuery, VerifierQuery},
     transcript::{Hashable, Sampleable, Transcript},
     utils::helpers::ProcessedSerdeObject,
@@ -50,6 +50,35 @@ pub trait PolynomialCommitmentScheme<F: PrimeField>: Clone + Debug {
         poly: &Polynomial<F, LagrangeCoeff>,
     ) -> Self::Commitment;
 
+    /// Commit in coefficient form with storage error propagation.
+    fn try_commit(
+        params: &Self::Parameters,
+        polynomial: &Polynomial<F, Coeff>,
+    ) -> io::Result<Self::Commitment> {
+        Ok(Self::commit(params, polynomial))
+    }
+
+    /// Commit in Lagrange form with storage error propagation.
+    fn try_commit_lagrange(
+        params: &Self::Parameters,
+        polynomial: &Polynomial<F, LagrangeCoeff>,
+    ) -> io::Result<Self::Commitment> {
+        Ok(Self::commit_lagrange(params, polynomial))
+    }
+
+    /// Open a set of queries while preserving storage errors.
+    fn try_multi_open<T: Transcript>(
+        params: &Self::Parameters,
+        prover_query: &[ProverQuery<F>],
+        transcript: &mut T,
+    ) -> Result<(), MultiOpenError>
+    where
+        F: Sampleable<T::Hash> + Hash + Ord + Hashable<T::Hash>,
+        Self::Commitment: Hashable<T::Hash>,
+    {
+        Self::multi_open(params, prover_query, transcript).map_err(MultiOpenError::Proof)
+    }
+
     /// Create a multi-opening proof at a set of [ProverQuery]'s.
     fn multi_open<T: Transcript>(
         params: &Self::Parameters,
@@ -69,6 +98,27 @@ pub trait PolynomialCommitmentScheme<F: PrimeField>: Clone + Debug {
     where
         F: Sampleable<T::Hash> + Hash + Ord + Hashable<T::Hash>,
         Self::Commitment: 'com + Hashable<T::Hash>;
+}
+
+/// Failure creating a multi-opening proof with a fallible basis source.
+#[derive(Debug)]
+pub enum MultiOpenError {
+    /// An error in the original multi-opening protocol.
+    Proof(Error),
+    /// A read or authentication error from the parameter source.
+    Storage(io::Error),
+}
+
+impl From<Error> for MultiOpenError {
+    fn from(error: Error) -> Self {
+        Self::Proof(error)
+    }
+}
+
+impl From<io::Error> for MultiOpenError {
+    fn from(error: io::Error) -> Self {
+        Self::Storage(error)
+    }
 }
 
 /// Interface for verifier finalizer

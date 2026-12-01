@@ -776,7 +776,7 @@ fn plonk_api() {
             )
             .expect("parity mapped key");
 
-            let prove_single = |by_set: bool, min_k| {
+            let prove_single = |proof_params: &ParamsKZG<Bls12>, by_set: bool, min_k| {
                 let storage = tempfile::tempdir().unwrap();
                 let batches = Arc::new(AtomicUsize::new(0));
                 let observed = Arc::clone(&batches);
@@ -795,7 +795,7 @@ fn plonk_api() {
                 let mut transcript = CircuitTranscript::<State>::init();
                 create_proof_with_context::<Scalar, Scheme, _, _>(
                     &context,
-                    &params,
+                    proof_params,
                     &parity_key,
                     std::slice::from_ref(&parity_circuit),
                     #[cfg(feature = "committed-instances")]
@@ -820,11 +820,11 @@ fn plonk_api() {
                 (bytes, batches.load(Ordering::Relaxed))
             };
 
-            let (all_sets, all_batches) = prove_single(false, 0);
-            let (by_set, individual_batches) = prove_single(true, 0);
-            let (below_floor, below_floor_batches) = prove_single(true, K + 1);
-            let (below_floor_default, default_floor_batches) = prove_single(false, K + 1);
-            let (ordinary_again, ordinary_batches) = prove_single(false, 0);
+            let (all_sets, all_batches) = prove_single(&params, false, 0);
+            let (by_set, individual_batches) = prove_single(&params, true, 0);
+            let (below_floor, below_floor_batches) = prove_single(&params, true, K + 1);
+            let (below_floor_default, default_floor_batches) = prove_single(&params, false, K + 1);
+            let (ordinary_again, ordinary_batches) = prove_single(&params, false, 0);
             assert_eq!(all_batches, 1);
             assert!(individual_batches > 1);
             assert_eq!(below_floor_batches, default_floor_batches);
@@ -833,6 +833,34 @@ fn plonk_api() {
             assert!(all_sets == by_set, "per-set spill must preserve proof bytes");
             assert!(below_floor == below_floor_default, "below-floor opt-in must be inert");
             assert!(all_sets == ordinary_again, "opt-in must be scoped to its request");
+
+            #[cfg(feature = "native-memory")]
+            {
+                use std::io::Write as _;
+                use midnight_proofs::poly::kzg::authenticated_srs::AuthenticatedSrsReader;
+                let digest = |bytes: &[u8]| {
+                    blake2b_simd::Params::new().hash_length(32).hash(bytes)
+                };
+                let mut bytes = Vec::new();
+                params.write_mmap_companion(&mut bytes).unwrap();
+                // This small synthetic fixture fits in one 4 MiB manifest chunk.
+                assert!(bytes.len() < 4 * 1024 * 1024);
+                let mut companion = tempfile::NamedTempFile::new().unwrap();
+                companion.write_all(&bytes).unwrap();
+                let mut manifest = b"MNSRSH01".to_vec();
+                manifest.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+                manifest.extend_from_slice(digest(&bytes).as_bytes());
+                let reader = AuthenticatedSrsReader::open(
+                    companion.reopen().unwrap(), &manifest,
+                    digest(&manifest).as_bytes().try_into().unwrap(),
+                ).unwrap();
+                let authenticated = ParamsKZG::<Bls12>::read_authenticated_companion(reader, K)
+                    .expect("authenticated companion");
+                let (auth_proof, auth_batches) = prove_single(&authenticated, true, 0);
+                assert_eq!(auth_batches, individual_batches);
+                assert!(auth_proof == by_set, "authenticated SRS preserves the verified proof bytes");
+            }
+
         }
 
         let missing_spill_dir = tempfile::tempdir().unwrap().path().join("missing-spill");
