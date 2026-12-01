@@ -748,6 +748,74 @@ fn plonk_api() {
             &spilled_proof,
         );
 
+        {
+            use std::sync::{
+                atomic::{AtomicUsize, Ordering},
+                Arc,
+            };
+
+            use midnight_proofs::plonk::{ProverPhase, ProverProfiler};
+            use rand_core::SeedableRng;
+
+            let prove_single = |by_set: bool, min_k| {
+                let storage = tempfile::tempdir().unwrap();
+                let batches = Arc::new(AtomicUsize::new(0));
+                let observed = Arc::clone(&batches);
+                let mut context = ProverContext::new(CosetStoragePolicy::Spill {
+                    min_k,
+                    dir: Some(storage.path().to_owned()),
+                })
+                .with_profiler(ProverProfiler::new(move |phase| {
+                    if let ProverPhase::Begin("quotient.permutation_key_cosets") = phase {
+                        observed.fetch_add(1, Ordering::Relaxed);
+                    }
+                }));
+                if by_set {
+                    context = context.with_permutation_key_cosets_by_set();
+                }
+                let mut transcript = CircuitTranscript::<State>::init();
+                create_proof_with_context::<Scalar, Scheme, _, _>(
+                    &context,
+                    &params,
+                    &mapped,
+                    std::slice::from_ref(&circuit),
+                    #[cfg(feature = "committed-instances")]
+                    0,
+                    &[&[&[instance]]],
+                    &mut transcript,
+                    rand_chacha::ChaCha20Rng::seed_from_u64(123),
+                )
+                .expect("deterministic single-circuit spill proof");
+                let bytes = transcript.finalize();
+                let mut verifier_transcript = CircuitTranscript::<State>::init_from_bytes(&bytes);
+                let guard = prepare_plonk_proof(
+                    mapped.get_vk(),
+                    #[cfg(feature = "committed-instances")]
+                    &[&[]],
+                    &[&[&[instance][..]]],
+                    &mut verifier_transcript,
+                )
+                .expect("decode deterministic single-circuit proof");
+                guard.verify(&params.verifier_params()).expect("verify deterministic proof");
+                assert!(storage.path().read_dir().unwrap().next().is_none());
+                (bytes, batches.load(Ordering::Relaxed))
+            };
+
+            let (all_sets, all_batches) = prove_single(false, 0);
+            let (by_set, individual_batches) = prove_single(true, 0);
+            let (below_floor, below_floor_batches) = prove_single(true, K + 1);
+            let (below_floor_default, default_floor_batches) = prove_single(false, K + 1);
+            let (ordinary_again, ordinary_batches) = prove_single(false, 0);
+            assert_eq!(all_batches, 1);
+            assert!(individual_batches > 1);
+            assert_eq!(below_floor_batches, default_floor_batches);
+            assert!(below_floor_batches <= 1);
+            assert_eq!(ordinary_batches, 1);
+            assert!(all_sets == by_set, "per-set spill must preserve proof bytes");
+            assert!(below_floor == below_floor_default, "below-floor opt-in must be inert");
+            assert!(all_sets == ordinary_again, "opt-in must be scoped to its request");
+        }
+
         let missing_spill_dir = tempfile::tempdir().unwrap().path().join("missing-spill");
         let mut failed_transcript = CircuitTranscript::<State>::init();
         let error = create_plonk_proof_with_coset_policy::<Scalar, Scheme, _, _>(
