@@ -1,18 +1,31 @@
 use std::{fmt::Debug, io, sync::OnceLock};
 
 use ff::{Field, PrimeField};
-use group::{prime::PrimeCurveAffine, Curve, Group};
+use group::{Curve, Group, prime::PrimeCurveAffine};
 use midnight_curves::pairing::{Engine, MultiMillerLoop};
 use rand_core::RngCore;
 
 use crate::{
     poly::{commitment::Params, kzg::bases::BasesStorage},
     utils::{
+        SerdeFormat,
         arithmetic::{g_to_lagrange, parallelize},
         helpers::ProcessedSerdeObject,
-        SerdeFormat,
     },
 };
+
+#[cfg(all(feature = "mmap", not(target_family = "wasm")))]
+const COMPANION_HEADER_LEN: usize = 96;
+
+#[cfg(all(feature = "mmap", not(target_family = "wasm")))]
+struct CompanionLayout {
+    k: u32,
+    basis_count: usize,
+    monomial: std::ops::Range<usize>,
+    lagrange: Option<std::ops::Range<usize>>,
+    g2: std::ops::Range<usize>,
+    s_g2: std::ops::Range<usize>,
+}
 
 /// These are the public parameters for the polynomial commitment scheme.
 ///
@@ -454,6 +467,160 @@ where
         h
     }
 
+    #[cfg(all(feature = "mmap", not(target_family = "wasm")))]
+    fn companion_layout(
+        bytes: &[u8],
+        file_len: usize,
+        base_addr: usize,
+    ) -> io::Result<CompanionLayout> {
+        const MAGIC: &[u8; 8] = b"MDNGHTV2";
+        const VERSION: u32 = 2;
+
+        fn bad(msg: &'static str) -> io::Error {
+            io::Error::new(io::ErrorKind::InvalidData, msg)
+        }
+        // Avoid silently wrapping file offsets on 32-bit targets.
+        fn field_usize(bytes: &[u8], at: usize, what: &'static str) -> io::Result<usize> {
+            let raw = u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
+            usize::try_from(raw).map_err(|_| bad(what))
+        }
+        fn field_u32(bytes: &[u8], at: usize) -> u32 {
+            u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())
+        }
+        let block = |off: usize, len: usize, what| {
+            let end =
+                off.checked_add(len).filter(|end| *end <= file_len).ok_or_else(|| bad(what))?;
+            Ok::<_, io::Error>(off..end)
+        };
+
+        if bytes.len() < COMPANION_HEADER_LEN {
+            return Err(bad("header truncated"));
+        }
+        if &bytes[0..8] != MAGIC {
+            return Err(bad(
+                "bad magic — not a companion file, or a v1 companion, which this reader refuses rather than misreads",
+            ));
+        }
+        if field_u32(bytes, 8) != VERSION {
+            return Err(bad("unsupported companion version"));
+        }
+        let k = field_u32(bytes, 12);
+        let point_size = usize::try_from(field_u32(bytes, 16)).map_err(|_| bad("point_size"))?;
+        if point_size != std::mem::size_of::<E::G1>() {
+            return Err(bad(
+                "point_size mismatch — companion file built for a different layout",
+            ));
+        }
+        let flags = field_u32(bytes, 20);
+        let has_g_lagrange = (flags & 0x1) != 0;
+        // Identity (bytes 24..32): see `layout_identity` for the rule and its limits.
+        let identity = u64::from_le_bytes(bytes[24..32].try_into().unwrap());
+        if identity != Self::layout_identity(k) {
+            return Err(bad(
+                "companion identity mismatch — built for a different curve, layout, or k",
+            ));
+        }
+
+        let g_off = field_usize(bytes, 32, "g_offset")?;
+        let g_count = field_usize(bytes, 40, "g_count")?;
+        let gl_off = field_usize(bytes, 48, "g_lagrange_offset")?;
+        let gl_count = field_usize(bytes, 56, "g_lagrange_count")?;
+        let g2_off = field_usize(bytes, 64, "g2_offset")?;
+        let g2_size = field_usize(bytes, 72, "g2_size")?;
+        let s_g2_off = field_usize(bytes, 80, "s_g2_offset")?;
+        let s_g2_size = field_usize(bytes, 88, "s_g2_size")?;
+
+        // k / count consistency: the monomial basis has exactly 2^k points and
+        // the Lagrange basis, if present, the same.
+        let expected = 1usize.checked_shl(k).ok_or_else(|| bad("k too large"))?;
+        if g_count != expected {
+            return Err(bad("g_count does not match 2^k"));
+        }
+        if has_g_lagrange && gl_count != expected {
+            return Err(bad("g_lagrange_count does not match 2^k"));
+        }
+
+        let basis = |off: usize, count: usize, range_error, alignment_error| {
+            let len = count.checked_mul(point_size).ok_or_else(|| bad(range_error))?;
+            let addr = base_addr.checked_add(off).ok_or_else(|| bad(range_error))?;
+            if addr % std::mem::align_of::<E::G1>() != 0 {
+                return Err(bad(alignment_error));
+            }
+            block(off, len, range_error)
+        };
+        let monomial = basis(
+            g_off,
+            g_count,
+            "g block out of range",
+            "g block misaligned for E::G1",
+        )?;
+        let lagrange = if has_g_lagrange {
+            Some(basis(
+                gl_off,
+                gl_count,
+                "g_lagrange block out of range",
+                "g_lagrange block misaligned for E::G1",
+            )?)
+        } else {
+            None
+        };
+        Ok(CompanionLayout {
+            k,
+            basis_count: expected,
+            monomial,
+            lagrange,
+            g2: block(g2_off, g2_size, "g2 block out of range")?,
+            s_g2: block(s_g2_off, s_g2_size, "s_g2 block out of range")?,
+        })
+    }
+
+    #[cfg(all(feature = "mmap", not(target_family = "wasm")))]
+    fn read_companion_g2(reader: &mut impl io::Read) -> io::Result<E::G2>
+    where
+        E::G2: ProcessedSerdeObject,
+    {
+        E::G2::read(reader, SerdeFormat::RawBytes).map_err(|error| {
+            if error.kind() == io::ErrorKind::UnexpectedEof {
+                io::Error::new(io::ErrorKind::InvalidData, "short G2 block")
+            } else {
+                error
+            }
+        })
+    }
+
+    /// Check the layout and G2 encodings of a native SRS companion and return
+    /// its domain k.
+    ///
+    /// Reads the header and two G2 encodings from a seekable input. It never
+    /// maps the file or reads the G1 bases. Any later proving load must
+    /// establish backing immutability and authenticate the companion
+    /// separately. The reader's position changes.
+    #[cfg(all(feature = "mmap", not(target_family = "wasm")))]
+    pub fn inspect_mmap_companion(reader: &mut (impl io::Read + io::Seek)) -> io::Result<u32>
+    where
+        E::G1: crate::poly::kzg::bases::PlainBytes,
+        E::G2: ProcessedSerdeObject,
+    {
+        use io::{Read as _, SeekFrom};
+        let file_len = usize::try_from(reader.seek(SeekFrom::End(0))?)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "companion too large"))?;
+        if file_len < COMPANION_HEADER_LEN {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "header truncated",
+            ));
+        }
+        reader.seek(SeekFrom::Start(0))?;
+        let mut header = [0; COMPANION_HEADER_LEN];
+        reader.read_exact(&mut header)?;
+        let layout = Self::companion_layout(&header, file_len, 0)?;
+        for range in [layout.g2, layout.s_g2] {
+            reader.seek(SeekFrom::Start(range.start as u64))?;
+            Self::read_companion_g2(&mut reader.take(range.len() as u64))?;
+        }
+        Ok(layout.k)
+    }
+
     /// Reads params from a memory-mapped companion file produced by
     /// [`write_mmap_companion`](Self::write_mmap_companion).
     ///
@@ -501,12 +668,11 @@ where
     /// What the header check buys, precisely:
     ///
     /// - the magic, `point_size`, every offset and count, and the alignment of
-    ///   each block are validated before anything is mapped, so a truncated,
+    ///   each block are validated before creating typed slices, so a truncated,
     ///   mismatched or out-of-range file fails with `InvalidData` rather than
     ///   producing UB at MSM time;
-    /// - the *contents* are not validated. Bytes inside a well-formed block are
-    ///   reinterpreted as `E::G1` without checking that they encode points on
-    ///   the curve.
+    /// - the two G2 encodings are checked. The G1 basis contents still rely on
+    ///   their trusted producer and are reinterpreted without decoding.
     ///
     /// A hostile file with a valid header can yield wrong proofs. The sealed
     /// `PlainBytes` bound restricts this operation to point types whose every
@@ -538,140 +704,18 @@ where
         // `PlainBytes` is sealed, so only curves this crate has checked qualify.
         E::G1: crate::poly::kzg::bases::PlainBytes,
     {
-        const HEADER_LEN: usize = 96;
-        const MAGIC: &[u8; 8] = b"MDNGHTV2";
-        const VERSION: u32 = 2;
-
-        fn bad(msg: &'static str) -> io::Error {
-            io::Error::new(io::ErrorKind::InvalidData, msg)
-        }
-        // `u64 -> usize` is a narrowing on 32-bit targets. `as` silently wraps —
-        // `2^32 + 128` becomes `128` and validation then succeeds against the
-        // wrong region — so every header value goes through `try_from`.
-        fn field_usize(bytes: &[u8], at: usize, what: &'static str) -> io::Result<usize> {
-            let raw = u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
-            usize::try_from(raw).map_err(|_| bad(what))
-        }
-        fn field_u32(bytes: &[u8], at: usize) -> u32 {
-            u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())
-        }
-        // A block is `[off, off + len)`; both the end and the containment are
-        // checked, never saturated — saturation turns an overflowing length into
-        // a plausible one.
-        fn block<'a>(
-            bytes: &'a [u8],
-            off: usize,
-            len: usize,
-            what: &'static str,
-        ) -> io::Result<&'a [u8]> {
-            let end = off.checked_add(len).ok_or_else(|| bad(what))?;
-            if end > bytes.len() {
-                return Err(bad(what));
-            }
-            Ok(&bytes[off..end])
-        }
-
-        let bytes: &[u8] = &mmap[..];
-        if bytes.len() < HEADER_LEN {
-            return Err(bad("header truncated"));
-        }
-        if &bytes[0..8] != MAGIC {
-            return Err(bad("bad magic — not a companion file, or a v1 companion, which this reader refuses rather than misreads"));
-        }
-        if field_u32(bytes, 8) != VERSION {
-            return Err(bad("unsupported companion version"));
-        }
-        let k = field_u32(bytes, 12);
-        let point_size = usize::try_from(field_u32(bytes, 16)).map_err(|_| bad("point_size"))?;
-        if point_size != std::mem::size_of::<E::G1>() {
-            return Err(bad(
-                "point_size mismatch — companion file built for a different layout",
-            ));
-        }
-        let flags = field_u32(bytes, 20);
-        let has_g_lagrange = (flags & 0x1) != 0;
-        // Identity (bytes 24..32): see `layout_identity` for the rule and its limits.
-        let identity = u64::from_le_bytes(bytes[24..32].try_into().unwrap());
-        if identity != Self::layout_identity(k) {
-            return Err(bad(
-                "companion identity mismatch — built for a different curve, layout, or k",
-            ));
-        }
-
-        let g_off = field_usize(bytes, 32, "g_offset")?;
-        let g_count = field_usize(bytes, 40, "g_count")?;
-        let gl_off = field_usize(bytes, 48, "g_lagrange_offset")?;
-        let gl_count = field_usize(bytes, 56, "g_lagrange_count")?;
-        let g2_off = field_usize(bytes, 64, "g2_offset")?;
-        let g2_size = field_usize(bytes, 72, "g2_size")?;
-        let s_g2_off = field_usize(bytes, 80, "s_g2_offset")?;
-        let s_g2_size = field_usize(bytes, 88, "s_g2_size")?;
-
-        // k / count consistency: the monomial basis has exactly 2^k points and
-        // the Lagrange basis, if present, the same.
-        let expected = 1usize.checked_shl(k).ok_or_else(|| bad("k too large"))?;
-        if k >= usize::BITS || g_count != expected {
-            return Err(bad("g_count does not match 2^k"));
-        }
-        if has_g_lagrange && gl_count != expected {
-            return Err(bad("g_lagrange_count does not match 2^k"));
-        }
-
-        let g_len = g_count.checked_mul(point_size).ok_or_else(|| bad("g range overflow"))?;
-        let g_block = block(bytes, g_off, g_len, "g block out of range")?;
-        // Alignment is not implied by the layout: block starts depend on
-        // `size_of::<E::G1>()` and need not land on `align_of` for every type.
-        // Checked on the *address*, with a checked add.
-        let g_addr = (bytes.as_ptr() as usize)
-            .checked_add(g_off)
-            .ok_or_else(|| bad("g address overflow"))?;
-        if g_addr % std::mem::align_of::<E::G1>() != 0 {
-            return Err(bad("g block misaligned for E::G1"));
-        }
-        let g_ptr = g_block.as_ptr() as *const E::G1;
-        // SAFETY: `g_block` lies inside the mapping, is `g_count * size_of` bytes,
-        // and starts on an `align_of::<E::G1>()` boundary (all checked above);
-        // `E::G1: PlainBytes` asserts every bit pattern is a valid value with no
-        // padding; the `Arc` clone keeps the mapping alive for the storage.
-        let g = unsafe { BasesStorage::mapped(mmap.clone(), g_ptr, g_count) };
-
-        let g_lagrange = if has_g_lagrange {
-            let gl_len =
-                gl_count.checked_mul(point_size).ok_or_else(|| bad("gl range overflow"))?;
-            let gl_block = block(bytes, gl_off, gl_len, "g_lagrange block out of range")?;
-            let gl_addr = (bytes.as_ptr() as usize)
-                .checked_add(gl_off)
-                .ok_or_else(|| bad("gl address overflow"))?;
-            if gl_addr % std::mem::align_of::<E::G1>() != 0 {
-                return Err(bad("g_lagrange block misaligned for E::G1"));
-            }
-            let gl_ptr = gl_block.as_ptr() as *const E::G1;
-            // SAFETY: as for `g`.
-            let gl = unsafe { BasesStorage::mapped(mmap.clone(), gl_ptr, gl_count) };
-            Some(gl)
-        } else {
-            None
+        let layout = Self::companion_layout(&mmap, mmap.len(), mmap.as_ptr() as usize)?;
+        let g2 = Self::read_companion_g2(&mut &mmap[layout.g2])?;
+        let s_g2 = Self::read_companion_g2(&mut &mmap[layout.s_g2])?;
+        let map_basis = |range: std::ops::Range<usize>| {
+            let ptr = mmap[range].as_ptr().cast::<E::G1>();
+            // SAFETY: the parser verified bounds, alignment and the point
+            // count. PlainBytes covers G1's representation. Both the Arc and
+            // the caller's immutability promise carry over to each basis.
+            unsafe { BasesStorage::mapped(mmap.clone(), ptr, layout.basis_count) }
         };
-        // The Lagrange basis is a `OnceLock` so `read_custom_lazy` can leave it
-        // unset and recompute on first use; a companion that carries it is set
-        // eagerly here, one that does not leaves it for the same lazy path.
-        let g_lagrange = {
-            let cell = std::sync::OnceLock::new();
-            if let Some(gl) = g_lagrange {
-                let _ = cell.set(gl);
-            }
-            cell
-        };
-
-        // g2 / s_g2 use the SerdeFormat encoding, not the raw layout, so they are
-        // parsed rather than mapped — but their ranges are still checked first,
-        // so a truncated file returns `InvalidData` instead of panicking on the
-        // slice.
-        let mut g2_slice = block(bytes, g2_off, g2_size, "g2 block out of range")?;
-        let mut s_g2_slice = block(bytes, s_g2_off, s_g2_size, "s_g2 block out of range")?;
-        let g2 = E::G2::read(&mut g2_slice, SerdeFormat::RawBytesUnchecked)?;
-        let s_g2 = E::G2::read(&mut s_g2_slice, SerdeFormat::RawBytesUnchecked)?;
-
+        let g = map_basis(layout.monomial);
+        let g_lagrange = layout.lagrange.map(map_basis).map_or_else(OnceLock::new, OnceLock::from);
         Ok(Self {
             g,
             g_lagrange,
@@ -707,7 +751,6 @@ where
         // Same sealed trait, same reason.
         E::G1: crate::poly::kzg::bases::PlainBytes,
     {
-        const HEADER_LEN: usize = 96;
         const G_OFFSET: u64 = 128; // 128-byte alignment for SIMD friendliness
 
         let n = self.g.len() as u64;
@@ -749,7 +792,7 @@ where
         writer.write_all(&s_g2_offset.to_le_bytes())?;
         writer.write_all(&s_g2_size.to_le_bytes())?;
         // Pad to G_OFFSET
-        let pad = G_OFFSET as usize - HEADER_LEN;
+        let pad = G_OFFSET as usize - COMPANION_HEADER_LEN;
         writer.write_all(&vec![0u8; pad])?;
 
         // g block: raw bytes of consecutive E::G1 in memory layout
@@ -840,7 +883,7 @@ mod test {
     use crate::{
         poly::{
             commitment::PolynomialCommitmentScheme,
-            kzg::{params::ParamsKZG, KZGCommitmentScheme},
+            kzg::{KZGCommitmentScheme, params::ParamsKZG},
         },
         utils::SerdeFormat,
     };
@@ -1035,6 +1078,12 @@ mod companion_rejection {
     }
 
     fn assert_rejected(bytes: Vec<u8>, what: &str) {
+        let inspected =
+            ParamsKZG::<Bls12>::inspect_mmap_companion(&mut std::io::Cursor::new(&bytes));
+        assert_eq!(
+            inspected.expect_err(what).kind(),
+            std::io::ErrorKind::InvalidData,
+        );
         match load(bytes) {
             Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::InvalidData, "{what}: {e}"),
             Ok(_) => panic!("{what}: a damaged companion was accepted"),
@@ -1050,7 +1099,11 @@ mod companion_rejection {
 
     #[test]
     fn the_undamaged_file_loads() {
-        let params = load(good()).expect("good companion must load");
+        let companion = good();
+        let k = ParamsKZG::<Bls12>::inspect_mmap_companion(&mut std::io::Cursor::new(&companion))
+            .expect("good companion must inspect");
+        assert_eq!(k, K);
+        let params = load(companion).expect("good companion must load");
         assert_eq!(params.g.len(), 1 << K);
     }
 
@@ -1127,6 +1180,15 @@ mod companion_rejection {
         let g_off = u64::from_le_bytes(g[32..40].try_into().unwrap());
         put_u64(&mut g, 32, g_off + 1);
         assert_rejected(g, "g block misaligned by one byte");
+    }
+
+    #[test]
+    fn short_g2_blocks_return_invalid_data() {
+        for size_field in [72, 88] {
+            let mut companion = good();
+            put_u64(&mut companion, size_field, 1);
+            assert_rejected(companion, "short G2 block");
+        }
     }
 
     #[test]
