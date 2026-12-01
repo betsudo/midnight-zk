@@ -209,15 +209,21 @@ where
         let x4: E::Fr = transcript.squeeze_challenge();
 
         let final_poly = {
-            let mut polys = q_polys;
-            polys.push(f_poly);
             #[cfg(feature = "truncated-challenges")]
             let powers = truncated_powers(x4);
 
             #[cfg(not(feature = "truncated-challenges"))]
             let powers = powers(x4);
 
-            inner_product(&polys, powers)
+            // The transcript already has the evaluations, so each polynomial
+            // can be consumed and released as it is folded into the result.
+            q_polys
+                .into_iter()
+                .chain([f_poly])
+                .zip(powers)
+                .map(|(poly, weight)| poly * weight)
+                .reduce(|sum, poly| sum + poly)
+                .expect("the final opening combination includes the quotient")
         };
         let v = eval_polynomial(&final_poly, x3);
 
@@ -406,7 +412,9 @@ mod tests {
     use blake2b_simd::State as Blake2bState;
     use ff::WithSmallOrderMulGroup;
     use midnight_curves::{pairing::MultiMillerLoop, serde::SerdeObject, CurveAffine, CurveExt};
-    use rand_core::OsRng;
+    use rand_chacha::ChaCha20Rng;
+    use rand_core::SeedableRng;
+    use sha2::{Digest, Sha256};
 
     use crate::{
         poly::{
@@ -428,9 +436,17 @@ mod tests {
 
         const K: u32 = 4;
 
-        let params: ParamsKZG<Bls12> = ParamsKZG::unsafe_setup(K, OsRng);
+        let params: ParamsKZG<Bls12> = ParamsKZG::unsafe_setup(K, ChaCha20Rng::from_seed([42; 32]));
 
         let proof = create_proof::<_, CircuitTranscript<Blake2bState>>(&params);
+        let proof_sha256 = format!("{:x}", Sha256::digest(&proof));
+        // These digests were captured with the clone-based combination.
+        #[cfg(not(feature = "truncated-challenges"))]
+        let expected = "1590fc42ac6b9c328b816672f45b3238bd908d140f9a91128d8667553003e74a";
+        #[cfg(feature = "truncated-challenges")]
+        let expected = "1cae49e67876181e2c03bca01856b6da9914d9604769e0aa09bb264c75c46ba8";
+        assert_eq!(proof_sha256, expected);
+        println!("deterministic_kzg_proof_sha256={proof_sha256}");
 
         let verifier_params = params.verifier_params();
         verify::<Bls12, CircuitTranscript<Blake2bState>>(&verifier_params, &proof[..], false);
