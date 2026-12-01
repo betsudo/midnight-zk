@@ -43,8 +43,8 @@ use crate::{
     transcript::{Hashable, Sampleable, Transcript},
     utils::{
         arithmetic::{
-            eval_polynomial, evals_inner_product, inner_product, kate_division,
-            lagrange_interpolate, msm_inner_product, powers, CurveAffine, CurveExt, MSM,
+            eval_polynomial, evals_inner_product, inner_product, lagrange_interpolate,
+            msm_inner_product, powers, CurveAffine, CurveExt, MSM,
         },
         helpers::ProcessedSerdeObject,
     },
@@ -144,14 +144,13 @@ where
         //
         // The (len, i) key provides a deterministic total order even when two sets
         // share the same cardinality.
-        #[cfg(feature = "bench-trace-phases")]
-        let bounded_opening = std::env::var("MIDNIGHT_BENCH_BOUNDED_OPENING").as_deref() == Ok("1");
-        #[cfg(not(feature = "bench-trace-phases"))]
-        let bounded_opening = false;
-        assert!(
-            bounded_opening || !point_sets.is_empty(),
-            "opening needs at least one query"
-        );
+        if point_sets.is_empty() {
+            #[cfg(feature = "bench-trace-phases")]
+            let allow_empty = std::env::var("MIDNIGHT_BENCH_BOUNDED_OPENING").as_deref() == Ok("1");
+            #[cfg(not(feature = "bench-trace-phases"))]
+            let allow_empty = false;
+            assert!(allow_empty, "opening needs at least one query");
+        }
         let mut ordered: Vec<_> = point_sets.into_iter().zip(q_polys).enumerate().collect();
         ordered.sort_by_key(|(index, (points, _))| (points.len(), *index));
         let (q_polys, point_sets): (Vec<_>, Vec<_>) =
@@ -180,7 +179,7 @@ where
 
         let x4: E::Fr = transcript.squeeze_challenge();
 
-        let final_poly = {
+        let mut final_poly = {
             #[cfg(feature = "truncated-challenges")]
             let powers = truncated_powers(x4);
 
@@ -197,20 +196,10 @@ where
                 .reduce(|sum, poly| sum + poly)
                 .expect("the final opening combination includes the quotient")
         };
-        let v = eval_polynomial(&final_poly, x3);
-
-        let pi = if bounded_opening {
-            let mut pi_poly = final_poly;
-            pi_poly.values[0] -= v;
-            divide_opening_polynomial(&mut pi_poly.values, x3);
-            Self::commit(params, &pi_poly)
-        } else {
-            let pi_poly = Polynomial {
-                values: kate_division(&(&final_poly - v).values, x3),
-                _marker: PhantomData,
-            };
-            Self::commit(params, &pi_poly)
-        };
+        // Subtracting the evaluation changes only the discarded remainder of
+        // division by (X - x3). Reuse the owned polynomial for the witness.
+        divide_opening_polynomial(&mut final_poly.values, x3);
+        let pi = Self::commit(params, &final_poly);
 
         transcript.write(&pi).map_err(|_| Error::OpeningError)
     }
@@ -390,7 +379,7 @@ mod tests {
     use rand_core::SeedableRng;
     use sha2::{Digest, Sha256};
 
-    use super::accumulate_opening_quotient;
+    use super::{accumulate_opening_quotient, divide_opening_polynomial};
     use crate::{
         poly::{
             commitment::{Guard, PolynomialCommitmentScheme},
@@ -425,6 +414,21 @@ mod tests {
                     accumulate_opening_quotient(&mut actual, &polynomial, points, weight);
                     assert_eq!(actual, expected);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn test_witness_quotient_is_independent_of_remainder() {
+        for len in [1, 2, 17] {
+            let coefficients: Vec<_> = (0..len).map(|i| Fq::from(i * i + 2)).collect();
+            for root in [Fq::ZERO, Fq::ONE, -Fq::from(7)] {
+                let mut adjusted = coefficients.clone();
+                adjusted[0] -= eval_polynomial(&coefficients, root);
+                let expected = kate_division(&adjusted, root);
+                let mut actual = coefficients.clone();
+                divide_opening_polynomial(&mut actual, root);
+                assert_eq!(actual, expected);
             }
         }
     }
