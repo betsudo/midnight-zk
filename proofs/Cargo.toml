@@ -75,7 +75,11 @@ midnight-curves = { version = "0.3.0", path = "../curves", features = [
   "portable",
 ] }
 
+[target.'cfg(target_os = "android")'.dependencies]
+midnight-vulkan-ntt = { path = "../vulkan", version = "0.0.0", optional = true }
+
 [features]
+vulkan-fixed-ntt-experiment = ["native-memory", "bench-trace-phases", "dep:midnight-vulkan-ntt"]
 default = ["committed-instances"]
 native-memory = ["disk-spill"]
 mmap = ["dep:memmap2"]

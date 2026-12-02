@@ -1,0 +1,138 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Fixed-coset route for the Android Vulkan benchmark.
+#![allow(unsafe_code)]
+
+use ff::{Field, PrimeField};
+use midnight_curves::Fq;
+use midnight_vulkan_ntt::Context;
+use std::{any::TypeId, cell::RefCell, sync::OnceLock, time::Instant};
+
+const MAX_LOG: u32 = 22;
+const HIGH_LOG: u32 = 11;
+const TABLE_LEN: usize = 1 << HIGH_LOG;
+type Tables = [[u64; 4]; TABLE_LEN * 2];
+
+thread_local! {
+    static CONTEXT: RefCell<Option<Option<Context>>> = const { RefCell::new(None) };
+}
+
+pub(crate) struct Scope;
+impl Drop for Scope {
+    fn drop(&mut self) {
+        CONTEXT.with(|slot| {
+            slot.replace(None);
+        });
+    }
+}
+
+fn root(k: u32) -> Fq {
+    (k..Fq::S).fold(Fq::ROOT_OF_UNITY, |w, _| w.square())
+}
+
+fn limbs(value: Fq) -> [u64; 4] {
+    // SAFETY: Fq is repr(transparent) over blst_fr, whose storage is [u64; 4].
+    const {
+        assert!(size_of::<Fq>() == size_of::<[u64; 4]>());
+        assert!(align_of::<Fq>() == align_of::<[u64; 4]>());
+    }
+    unsafe { (&raw const value).cast::<[u64; 4]>().read() }
+}
+
+fn twiddles() -> &'static Tables {
+    static TABLES: OnceLock<Box<Tables>> = OnceLock::new();
+    TABLES.get_or_init(|| {
+        let mut table = Vec::with_capacity(TABLE_LEN * 2);
+        for omega in [root(HIGH_LOG), root(MAX_LOG)] {
+            let mut power = Fq::ONE;
+            for _ in 0..TABLE_LEN {
+                table.push(limbs(power));
+                power *= omega;
+            }
+        }
+        table.into_boxed_slice().try_into().expect("twiddle table size")
+    })
+}
+
+pub(crate) fn try_forward<F: Field>(values: &mut [F], omega: F, log_n: u32) -> bool {
+    if std::env::var("MIDNIGHT_EXPERIMENTAL_VULKAN_FIXED").as_deref() != Ok("1")
+        || TypeId::of::<F>() != TypeId::of::<Fq>()
+        || !(12..=MAX_LOG).contains(&log_n)
+        || values.len() != 1usize << log_n
+    {
+        return false;
+    }
+    // SAFETY: the TypeId check establishes F = Fq. These exclusively
+    // borrowed values have the same reduced Montgomery representation as
+    // the shader. Neither a context refusal nor a failed submit mutates them.
+    let standard_root = unsafe { (&raw const omega).cast::<Fq>().read() } == root(log_n);
+    if !standard_root {
+        return false;
+    }
+    let values = unsafe {
+        std::slice::from_raw_parts_mut(values.as_mut_ptr().cast::<[u64; 4]>(), values.len())
+    };
+    CONTEXT.with(|slot| {
+        let mut state = slot.borrow_mut();
+        let Some(context) = state.get_or_insert_with(|| {
+            let context = Context::new(log_n, twiddles());
+            if context.is_none() {
+                eprintln!("midnight_bench_vulkan_fixed_fallback k={log_n} reason=initialization");
+            }
+            context
+        }) else {
+            return false;
+        };
+        let start = Instant::now();
+        if context.forward(values) {
+            eprintln!(
+                "midnight_bench_vulkan_fixed_ntt k={log_n} wallUs={}",
+                start.elapsed().as_micros()
+            );
+            true
+        } else {
+            eprintln!("midnight_bench_vulkan_fixed_fallback k={log_n} reason=execution");
+            *state = Some(None);
+            false
+        }
+    })
+}
+
+#[cfg(feature = "bench-trace-phases")]
+pub(crate) fn parity_probe(log_n: u32) -> bool {
+    let _scope = Scope;
+    let omega = root(log_n);
+    let mut input: Vec<_> = (0..1u64 << log_n)
+        .map(|i| {
+            if i % 17 == 0 {
+                Fq::ZERO
+            } else {
+                Fq::from(i * i + 17) - Fq::from(3)
+            }
+        })
+        .collect();
+    let mut cpu = input.clone();
+    let cpu_start = Instant::now();
+    if log_n >= 20 && std::env::var("MIDNIGHT_BENCH_FACTORED_TWIDDLES").as_deref() == Ok("1") {
+        midnight_curves::fft::fft_with_factored_twiddles(&mut cpu, omega, log_n);
+    } else {
+        midnight_curves::fft::best_fft(&mut cpu, omega, log_n);
+    }
+    let cpu_time = cpu_start.elapsed();
+    let gpu_start = Instant::now();
+    if !try_forward(&mut input, omega, log_n) {
+        return false;
+    }
+    eprintln!(
+        "midnight_bench_vulkan_parity k={log_n} cpuUs={} gpuColdUs={}",
+        cpu_time.as_micros(),
+        gpu_start.elapsed().as_micros()
+    );
+    if let Some(i) = input.iter().zip(&cpu).position(|(gpu, cpu)| gpu != cpu) {
+        eprintln!(
+            "Vulkan FFT first mismatch at {i}: gpu={:?} cpu={:?}",
+            input[i], cpu[i]
+        );
+        return false;
+    }
+    true
+}

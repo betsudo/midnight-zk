@@ -291,25 +291,51 @@ impl<F: WithSmallOrderMulGroup<3>> EvaluationDomain<F> {
         &self,
         coefficients: &[F],
         residue: usize,
+        residue_k: u32,
     ) -> Polynomial<F, ExtendedLagrangeCoeff> {
         assert_eq!(coefficients.len(), self.n as usize);
-        assert!(residue < self.extended_len() / coefficients.len());
+        assert!(self.k == residue_k || self.k == residue_k + 1);
+        let residue_len = 1usize << residue_k;
+        assert!(residue < self.extended_len() / residue_len);
 
-        // For output indices residue + stride * j, the evaluation point is
-        // (g_coset * extended_omega^residue) * omega^j.
+        // At shift * omega^j, the upper half contributes shift^residue_len:
+        // (omega^j)^residue_len is 1. This keeps every k=23 Vulkan buffer
+        // within the k=22 binding limit while retaining the final index order.
         let shift = self.g_coset * self.extended_omega.pow_vartime([residue as u64]);
-        let mut values = coefficients.to_vec();
-        parallelize(&mut values, |values, start| {
-            let mut power = shift.pow_vartime([start as u64]);
-            for value in values {
-                *value *= &power;
-                power *= &shift;
-            }
-        });
-        if self.k >= 20 && std::env::var("MIDNIGHT_BENCH_FACTORED_TWIDDLES").as_deref() == Ok("1") {
-            midnight_curves::fft::fft_with_factored_twiddles(&mut values, self.omega, self.k);
+        let (lower, upper) = coefficients.split_at(residue_len);
+        let mut values = lower.to_vec();
+        let omega = if upper.is_empty() {
+            parallelize(&mut values, |values, start| {
+                let mut power = shift.pow_vartime([start as u64]);
+                for value in values {
+                    *value *= &power;
+                    power *= &shift;
+                }
+            });
+            self.omega
         } else {
-            Self::fft(&mut values, self.omega, self.k);
+            let upper_scale = shift.pow_vartime([residue_len as u64]);
+            parallelize(&mut values, |values, start| {
+                let mut power = shift.pow_vartime([start as u64]);
+                for (value, upper) in values.iter_mut().zip(&upper[start..]) {
+                    *value = (*value + *upper * upper_scale) * power;
+                    power *= &shift;
+                }
+            });
+            self.omega.square()
+        };
+        #[cfg(all(target_os = "android", feature = "vulkan-fixed-ntt-experiment"))]
+        if super::vulkan_fixed::try_forward(&mut values, omega, residue_k) {
+            return Polynomial {
+                values,
+                _marker: PhantomData,
+            };
+        }
+        if residue_k >= 20 && std::env::var("MIDNIGHT_BENCH_FACTORED_TWIDDLES").as_deref() == Ok("1")
+        {
+            midnight_curves::fft::fft_with_factored_twiddles(&mut values, omega, residue_k);
+        } else {
+            Self::fft(&mut values, omega, residue_k);
         }
         Polynomial {
             values,
