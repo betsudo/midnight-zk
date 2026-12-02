@@ -16,13 +16,13 @@
 //! Fixed-coset route for the Android Vulkan benchmark.
 #![allow(unsafe_code)]
 
-use std::{any::TypeId, cell::RefCell, sync::OnceLock, time::Instant};
+use std::{any::TypeId, sync::OnceLock, time::Instant};
 
 use ff::{Field, PrimeField};
 use midnight_curves::Fq;
 use midnight_vulkan_ntt::Context;
 
-use crate::config::FixedCosetNtt;
+use crate::config::{FixedCosetBackend, FixedCosetNtt};
 
 const MAX_LOG: u32 = 22;
 const HIGH_LOG: u32 = 11;
@@ -39,16 +39,20 @@ struct ActiveContext {
     workgroup: Workgroup,
 }
 
-thread_local! {
-    static CONTEXT: RefCell<Option<Option<ActiveContext>>> = const { RefCell::new(None) };
+#[derive(Default)]
+pub(crate) struct Batch {
+    // None until initialization is attempted. Some(None) keeps a failed
+    // batch on CPU for its remaining residues.
+    active: Option<Option<ActiveContext>>,
 }
 
-pub(crate) struct Scope;
-impl Drop for Scope {
-    fn drop(&mut self) {
-        CONTEXT.with(|slot| {
-            slot.replace(None);
-        });
+pub(crate) fn legacy_backend() -> FixedCosetBackend {
+    if std::env::var("MIDNIGHT_EXPERIMENTAL_VULKAN_FIXED").as_deref() != Ok("1") {
+        FixedCosetBackend::Cpu
+    } else if std::env::var("MIDNIGHT_EXPERIMENTAL_VULKAN_WORKGROUP").as_deref() == Ok("256") {
+        FixedCosetBackend::Vulkan256
+    } else {
+        FixedCosetBackend::Vulkan128
     }
 }
 
@@ -80,35 +84,38 @@ fn twiddles() -> &'static Tables {
     })
 }
 
-pub(crate) fn try_forward<F: Field>(values: &mut [F], omega: F, ntt: &mut FixedCosetNtt) -> bool {
-    if std::env::var("MIDNIGHT_EXPERIMENTAL_VULKAN_FIXED").as_deref() != Ok("1") {
-        return false;
-    }
-    let log_n = ntt.residue_k;
-    if TypeId::of::<F>() != TypeId::of::<Fq>()
-        || !(12..=MAX_LOG).contains(&log_n)
-        || values.len() != 1usize << log_n
-    {
-        ntt.vulkan_unsupported_transforms += 1;
-        return false;
-    }
-    // SAFETY: the TypeId check establishes F = Fq. These exclusively
-    // borrowed values have the same reduced Montgomery representation as
-    // the shader. Neither a context refusal nor a failed submit mutates them.
-    let standard_root = unsafe { (&raw const omega).cast::<Fq>().read() } == root(log_n);
-    if !standard_root {
-        ntt.vulkan_unsupported_transforms += 1;
-        return false;
-    }
-    let values = unsafe {
-        std::slice::from_raw_parts_mut(values.as_mut_ptr().cast::<[u64; 4]>(), values.len())
-    };
-    CONTEXT.with(|slot| {
-        let mut state = slot.borrow_mut();
-        let Some(active) = state.get_or_insert_with(|| {
-            let tuned =
-                std::env::var("MIDNIGHT_EXPERIMENTAL_VULKAN_WORKGROUP").as_deref() == Ok("256");
-            if tuned {
+impl Batch {
+    pub(crate) fn try_forward<F: Field>(
+        &mut self,
+        values: &mut [F],
+        omega: F,
+        backend: FixedCosetBackend,
+        ntt: &mut FixedCosetNtt,
+    ) -> bool {
+        if backend == FixedCosetBackend::Cpu {
+            return false;
+        }
+        let log_n = ntt.residue_k;
+        if TypeId::of::<F>() != TypeId::of::<Fq>()
+            || !(12..=MAX_LOG).contains(&log_n)
+            || values.len() != 1usize << log_n
+        {
+            ntt.vulkan_unsupported_transforms += 1;
+            return false;
+        }
+        // SAFETY: the TypeId check establishes F = Fq. These exclusively
+        // borrowed values have the same reduced Montgomery representation as
+        // the shader. Neither a context refusal nor a failed submit mutates them.
+        let standard_root = unsafe { (&raw const omega).cast::<Fq>().read() } == root(log_n);
+        if !standard_root {
+            ntt.vulkan_unsupported_transforms += 1;
+            return false;
+        }
+        let values = unsafe {
+            std::slice::from_raw_parts_mut(values.as_mut_ptr().cast::<[u64; 4]>(), values.len())
+        };
+        let Some(active) = self.active.get_or_insert_with(|| {
+            if backend == FixedCosetBackend::Vulkan256 {
                 if let Some(context) = Context::new_with_local_size(log_n, twiddles(), 256) {
                     return Some(ActiveContext {
                         context,
@@ -144,15 +151,14 @@ pub(crate) fn try_forward<F: Field>(values: &mut [F], omega: F, ntt: &mut FixedC
         } else {
             ntt.vulkan_execution_failures += 1;
             eprintln!("midnight_bench_vulkan_fixed_fallback k={log_n} reason=execution");
-            *state = Some(None);
+            self.active = Some(None);
             false
         }
-    })
+    }
 }
 
 #[cfg(feature = "bench-trace-phases")]
 pub(crate) fn parity_probe(log_n: u32) -> bool {
-    let _scope = Scope;
     let omega = root(log_n);
     let mut input: Vec<_> = (0..1u64 << log_n)
         .map(|i| {
@@ -176,7 +182,7 @@ pub(crate) fn parity_probe(log_n: u32) -> bool {
         residue_k: log_n,
         ..Default::default()
     };
-    if !try_forward(&mut input, omega, &mut ntt) {
+    if !Batch::default().try_forward(&mut input, omega, legacy_backend(), &mut ntt) {
         return false;
     }
     eprintln!(
