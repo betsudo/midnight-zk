@@ -55,9 +55,36 @@ pub enum ProverPhase {
     Checkpoint(&'static str),
 }
 
-/// Optional observer for phase names. No circuit or witness data is sent.
+/// Observed execution of one segmented fixed-coset batch.
+#[cfg(feature = "bench-trace-phases")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct FixedCosetNtt {
+    /// Logarithm of the residue transform size, after any domain folding.
+    pub residue_k: u32,
+    /// Number of completed CPU residue transforms.
+    pub cpu_transforms: usize,
+    /// Number of completed Vulkan transforms with 128-thread workgroups.
+    pub vulkan_128_transforms: usize,
+    /// Number of completed Vulkan transforms with 256-thread workgroups.
+    pub vulkan_256_transforms: usize,
+    /// 256-thread context initializations that fell back to the 128-thread configuration.
+    pub vulkan_workgroup_fallbacks: usize,
+    /// Failed 128-thread context initializations.
+    pub vulkan_initialization_failures: usize,
+    /// Failed Vulkan submissions or executions.
+    pub vulkan_execution_failures: usize,
+    /// Residues the requested Vulkan route could not accept.
+    pub vulkan_unsupported_transforms: usize,
+}
+
+/// Optional observer for phase and benchmark events. No witness data is sent.
 #[derive(Clone)]
-pub struct ProverProfiler(Arc<dyn Fn(ProverPhase) + Send + Sync>);
+pub struct ProverProfiler {
+    phase: Arc<dyn Fn(ProverPhase) + Send + Sync>,
+    #[cfg(feature = "bench-trace-phases")]
+    fixed_coset_ntt: Option<Arc<dyn Fn(FixedCosetNtt) + Send + Sync>>,
+}
 
 impl std::fmt::Debug for ProverProfiler {
     fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -68,12 +95,29 @@ impl std::fmt::Debug for ProverProfiler {
 impl ProverProfiler {
     /// Create an observer that can be shared by one request and its parameter loader.
     pub fn new(observe: impl Fn(ProverPhase) + Send + Sync + 'static) -> Self {
-        Self(Arc::new(observe))
+        Self {
+            phase: Arc::new(observe),
+            #[cfg(feature = "bench-trace-phases")]
+            fixed_coset_ntt: None,
+        }
+    }
+
+    /// Observe actual fixed-coset backend use without parsing stderr.
+    ///
+    /// The callback receives one report per segmented batch, with any
+    /// completed transforms included if writing the spill returns an error.
+    #[cfg(feature = "bench-trace-phases")]
+    pub fn with_fixed_coset_ntt_observer(
+        mut self,
+        observe: impl Fn(FixedCosetNtt) + Send + Sync + 'static,
+    ) -> Self {
+        self.fixed_coset_ntt = Some(Arc::new(observe));
+        self
     }
 
     /// Enter a phase and end it when the returned guard is dropped.
     pub fn span(&self, phase: &'static str) -> ProverPhaseGuard<'_> {
-        (self.0)(ProverPhase::Begin(phase));
+        (self.phase)(ProverPhase::Begin(phase));
         ProverPhaseGuard {
             profiler: Some(self),
             phase,
@@ -92,7 +136,7 @@ pub struct ProverPhaseGuard<'a> {
 impl Drop for ProverPhaseGuard<'_> {
     fn drop(&mut self) {
         if let Some(profiler) = self.profiler {
-            (profiler.0)(ProverPhase::End(self.phase));
+            (profiler.phase)(ProverPhase::End(self.phase));
         }
     }
 }
@@ -159,9 +203,20 @@ impl ProverContext {
         self.cancel.as_ref().is_some_and(CancelToken::is_cancelled)
     }
 
+    #[cfg(all(unix, feature = "bench-trace-phases", feature = "disk-spill"))]
+    pub(crate) fn observe_fixed_coset_ntt(&self, report: FixedCosetNtt) {
+        if let Some(observe) = self
+            .profiler
+            .as_ref()
+            .and_then(|profiler| profiler.fixed_coset_ntt.as_ref())
+        {
+            observe(report);
+        }
+    }
+
     pub(crate) fn checkpoint(&self, phase: &'static str) -> Result<(), ProveWithPolicyError> {
         if let Some(profiler) = &self.profiler {
-            (profiler.0)(ProverPhase::Checkpoint(phase));
+            (profiler.phase)(ProverPhase::Checkpoint(phase));
         }
         if self.is_cancelled() {
             return Err(ProveWithPolicyError::Cancelled { phase });
@@ -173,6 +228,32 @@ impl ProverContext {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(unix, feature = "bench-trace-phases", feature = "disk-spill"))]
+    #[test]
+    fn fixed_coset_reports_are_scoped_to_the_request() {
+        use std::sync::Mutex;
+
+        let reports = Arc::new(Mutex::new(Vec::new()));
+        let profiler = ProverProfiler::new(|_| {}).with_fixed_coset_ntt_observer({
+            let reports = Arc::clone(&reports);
+            move |report| reports.lock().unwrap().push(report)
+        });
+        let observed = ProverContext::default().with_profiler(profiler);
+        let unrelated = ProverContext::default();
+        let report = FixedCosetNtt {
+            residue_k: 22,
+            vulkan_128_transforms: 1,
+            cpu_transforms: 2,
+            vulkan_workgroup_fallbacks: 1,
+            vulkan_execution_failures: 1,
+            ..Default::default()
+        };
+        unrelated.observe_fixed_coset_ntt(report);
+        assert!(reports.lock().unwrap().is_empty());
+        observed.observe_fixed_coset_ntt(report);
+        assert_eq!(&*reports.lock().unwrap(), &[report]);
+    }
 
     #[test]
     fn cloned_token_is_isolated_from_another_request() {

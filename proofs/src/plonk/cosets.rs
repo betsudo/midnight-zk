@@ -185,6 +185,7 @@ pub(super) fn build_fixed_cosets<F, P>(
     polys: &[P],
     domain: &EvaluationDomain<F>,
     policy: &CosetStoragePolicy,
+    _context: &super::ProverContext,
 ) -> io::Result<Cosets<F>>
 where
     F: WithSmallOrderMulGroup<3>,
@@ -216,8 +217,13 @@ where
                 } else {
                     residue_k
                 };
-                return spill_segmented_cosets(dir, polys, domain, residue_storage, residue_k)
-                    .map(Cosets::from_spill);
+                let mut ntt = super::FixedCosetNtt {
+                    residue_k,
+                    ..Default::default()
+                };
+                let result = spill_segmented_cosets(dir, polys, domain, residue_storage, &mut ntt);
+                _context.observe_fixed_coset_ntt(ntt);
+                return result.map(Cosets::from_spill);
             }
         }
     }

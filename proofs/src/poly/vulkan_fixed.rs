@@ -7,13 +7,25 @@ use midnight_curves::Fq;
 use midnight_vulkan_ntt::Context;
 use std::{any::TypeId, cell::RefCell, sync::OnceLock, time::Instant};
 
+use crate::config::FixedCosetNtt;
+
 const MAX_LOG: u32 = 22;
 const HIGH_LOG: u32 = 11;
 const TABLE_LEN: usize = 1 << HIGH_LOG;
 type Tables = [[u64; 4]; TABLE_LEN * 2];
 
+enum Workgroup {
+    Default,
+    Tuned,
+}
+
+struct ActiveContext {
+    context: Context,
+    workgroup: Workgroup,
+}
+
 thread_local! {
-    static CONTEXT: RefCell<Option<Option<Context>>> = const { RefCell::new(None) };
+    static CONTEXT: RefCell<Option<Option<ActiveContext>>> = const { RefCell::new(None) };
 }
 
 pub(crate) struct Scope;
@@ -53,12 +65,16 @@ fn twiddles() -> &'static Tables {
     })
 }
 
-pub(crate) fn try_forward<F: Field>(values: &mut [F], omega: F, log_n: u32) -> bool {
-    if std::env::var("MIDNIGHT_EXPERIMENTAL_VULKAN_FIXED").as_deref() != Ok("1")
-        || TypeId::of::<F>() != TypeId::of::<Fq>()
+pub(crate) fn try_forward<F: Field>(values: &mut [F], omega: F, ntt: &mut FixedCosetNtt) -> bool {
+    if std::env::var("MIDNIGHT_EXPERIMENTAL_VULKAN_FIXED").as_deref() != Ok("1") {
+        return false;
+    }
+    let log_n = ntt.residue_k;
+    if TypeId::of::<F>() != TypeId::of::<Fq>()
         || !(12..=MAX_LOG).contains(&log_n)
         || values.len() != 1usize << log_n
     {
+        ntt.vulkan_unsupported_transforms += 1;
         return false;
     }
     // SAFETY: the TypeId check establishes F = Fq. These exclusively
@@ -66,6 +82,7 @@ pub(crate) fn try_forward<F: Field>(values: &mut [F], omega: F, log_n: u32) -> b
     // the shader. Neither a context refusal nor a failed submit mutates them.
     let standard_root = unsafe { (&raw const omega).cast::<Fq>().read() } == root(log_n);
     if !standard_root {
+        ntt.vulkan_unsupported_transforms += 1;
         return false;
     }
     let values = unsafe {
@@ -73,31 +90,44 @@ pub(crate) fn try_forward<F: Field>(values: &mut [F], omega: F, log_n: u32) -> b
     };
     CONTEXT.with(|slot| {
         let mut state = slot.borrow_mut();
-        let Some(context) = state.get_or_insert_with(|| {
+        let Some(active) = state.get_or_insert_with(|| {
             let tuned =
                 std::env::var("MIDNIGHT_EXPERIMENTAL_VULKAN_WORKGROUP").as_deref() == Ok("256");
             if tuned {
                 if let Some(context) = Context::new_with_local_size(log_n, twiddles(), 256) {
-                    return Some(context);
+                    return Some(ActiveContext {
+                        context,
+                        workgroup: Workgroup::Tuned,
+                    });
                 }
+                ntt.vulkan_workgroup_fallbacks += 1;
                 eprintln!("midnight_bench_vulkan_fixed_fallback k={log_n} reason=workgroup");
             }
             let context = Context::new(log_n, twiddles());
             if context.is_none() {
+                ntt.vulkan_initialization_failures += 1;
                 eprintln!("midnight_bench_vulkan_fixed_fallback k={log_n} reason=initialization");
             }
-            context
+            context.map(|context| ActiveContext {
+                context,
+                workgroup: Workgroup::Default,
+            })
         }) else {
             return false;
         };
         let start = Instant::now();
-        if context.forward(values) {
+        if active.context.forward(values) {
+            match active.workgroup {
+                Workgroup::Default => ntt.vulkan_128_transforms += 1,
+                Workgroup::Tuned => ntt.vulkan_256_transforms += 1,
+            }
             eprintln!(
                 "midnight_bench_vulkan_fixed_ntt k={log_n} wallUs={}",
                 start.elapsed().as_micros()
             );
             true
         } else {
+            ntt.vulkan_execution_failures += 1;
             eprintln!("midnight_bench_vulkan_fixed_fallback k={log_n} reason=execution");
             *state = Some(None);
             false
@@ -127,7 +157,11 @@ pub(crate) fn parity_probe(log_n: u32) -> bool {
     }
     let cpu_time = cpu_start.elapsed();
     let gpu_start = Instant::now();
-    if !try_forward(&mut input, omega, log_n) {
+    let mut ntt = FixedCosetNtt {
+        residue_k: log_n,
+        ..Default::default()
+    };
+    if !try_forward(&mut input, omega, &mut ntt) {
         return false;
     }
     eprintln!(

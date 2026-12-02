@@ -245,7 +245,7 @@ pub(super) fn spill_segmented_cosets<F, P>(
     inputs: &[P],
     domain: &crate::poly::EvaluationDomain<F>,
     residue_storage: SegmentedResidueStorage,
-    residue_k: u32,
+    ntt: &mut super::FixedCosetNtt,
 ) -> io::Result<MmappedPolys<F, crate::poly::ExtendedLagrangeCoeff>>
 where
     F: ff::WithSmallOrderMulGroup<3>,
@@ -253,7 +253,7 @@ where
 {
     #[cfg(all(target_os = "android", feature = "vulkan-fixed-ntt-experiment"))]
     let _vulkan_scope = crate::poly::vulkan_fixed::Scope;
-    let residue_len = 1usize << residue_k;
+    let residue_len = 1usize << ntt.residue_k;
     let extended_len = domain.extended_len();
     let residue_count = extended_len / residue_len;
     let element_bytes = std::num::NonZeroUsize::new(std::mem::size_of::<F>())
@@ -277,7 +277,7 @@ where
     for input in inputs {
         let coefficients = input.values();
         let transforms = (0..residue_count)
-            .map(|residue| domain.extended_coset_residue(coefficients, residue, residue_k));
+            .map(|residue| domain.extended_coset_residue(coefficients, residue, ntt));
         let column = match residue_storage {
             SegmentedResidueStorage::Spill => {
                 let residues = spill_iter_to_disk(spill_dir, transforms, residue_count, residue_len)?;
@@ -822,9 +822,18 @@ mod test {
                 SegmentedResidueStorage::Heap,
             ] {
                 for residue_k in [domain.k(), domain.k() - 1] {
+                    let mut ntt = crate::config::FixedCosetNtt {
+                        residue_k,
+                        ..Default::default()
+                    };
                     let actual =
-                        spill_segmented_cosets(None, &inputs, &domain, residue_storage, residue_k)
+                        spill_segmented_cosets(None, &inputs, &domain, residue_storage, &mut ntt)
                             .unwrap();
+                    assert_eq!(
+                        ntt.cpu_transforms,
+                        inputs.len() * (domain.extended_len() >> residue_k)
+                    );
+                    assert_eq!(ntt.vulkan_128_transforms + ntt.vulkan_256_transforms, 0);
                     for (index, input) in inputs.iter().enumerate() {
                         let expected = domain.coeff_to_extended(input.clone());
                         assert_eq!(actual.column(index), &expected[..]);
