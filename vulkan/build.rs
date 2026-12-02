@@ -10,25 +10,37 @@ fn main() {
     }
     let output = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let compiler = env::var_os("ANDROID_GLSLC").unwrap_or_else(|| "glslc".into());
-    let shader = output.join("ntt.spv");
-    let status = Command::new(compiler)
-        .args(["--target-env=vulkan1.1", "-O", "src/ntt.comp", "-o"])
-        .arg(&shader)
-        .status()
-        .expect("run Android glslc");
-    assert!(status.success(), "compile Vulkan NTT shader");
-    let bytes = fs::read(shader).expect("read SPIR-V");
-    assert!(!bytes.is_empty() && bytes.len() % 4 == 0);
-    let mut header = String::from("static const uint32_t NTT_SHADER[] = {\n");
-    for word in bytes.chunks_exact(4) {
+    let mut header = String::new();
+    for local_size in [128, 256] {
+        let shader = output.join(format!("ntt-{local_size}.spv"));
+        let status = Command::new(&compiler)
+            .args(["--target-env=vulkan1.1", "-O"])
+            .arg(format!("-DNTT_LOCAL_SIZE={local_size}"))
+            .args(["src/ntt.comp", "-o"])
+            .arg(&shader)
+            .status()
+            .expect("run Android glslc");
+        assert!(
+            status.success(),
+            "compile Vulkan NTT shader for {local_size}"
+        );
+        let bytes = fs::read(shader).expect("read SPIR-V");
+        assert!(!bytes.is_empty() && bytes.len() % 4 == 0);
         writeln!(
             header,
-            "0x{:08x}u,",
-            u32::from_le_bytes(word.try_into().unwrap())
+            "static const uint32_t NTT_SHADER_{local_size}[] = {{"
         )
         .unwrap();
+        for word in bytes.chunks_exact(4) {
+            writeln!(
+                header,
+                "0x{:08x}u,",
+                u32::from_le_bytes(word.try_into().unwrap())
+            )
+            .unwrap();
+        }
+        header.push_str("};\n");
     }
-    header.push_str("};\n");
     fs::write(output.join("shader.h"), header).expect("write shader header");
     cc::Build::new()
         .file("src/ntt.c")

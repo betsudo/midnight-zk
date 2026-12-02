@@ -74,6 +74,14 @@ pub(crate) fn try_forward<F: Field>(values: &mut [F], omega: F, log_n: u32) -> b
     CONTEXT.with(|slot| {
         let mut state = slot.borrow_mut();
         let Some(context) = state.get_or_insert_with(|| {
+            let tuned =
+                std::env::var("MIDNIGHT_EXPERIMENTAL_VULKAN_WORKGROUP").as_deref() == Ok("256");
+            if tuned {
+                if let Some(context) = Context::new_with_local_size(log_n, twiddles(), 256) {
+                    return Some(context);
+                }
+                eprintln!("midnight_bench_vulkan_fixed_fallback k={log_n} reason=workgroup");
+            }
             let context = Context::new(log_n, twiddles());
             if context.is_none() {
                 eprintln!("midnight_bench_vulkan_fixed_fallback k={log_n} reason=initialization");
