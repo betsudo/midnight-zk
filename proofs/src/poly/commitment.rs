@@ -5,7 +5,7 @@ use std::{fmt::Debug, hash::Hash, io};
 use ff::{FromUniformBytes, PrimeField};
 
 use crate::{
-    plonk::{Circuit, k_from_circuit},
+    plonk::{k_from_circuit, Circuit},
     poly::{Coeff, Error, LagrangeCoeff, Polynomial, ProverQuery, VerifierQuery},
     transcript::{Hashable, Sampleable, Transcript},
     utils::helpers::ProcessedSerdeObject,

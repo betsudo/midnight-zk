@@ -7,10 +7,10 @@ use rayon::current_num_threads;
 
 use super::Argument;
 use crate::{
-    plonk::{CosetStoragePolicy, Error, ProveWithPolicyError, ProverContext, cosets::TraceColumn},
+    plonk::{cosets::TraceColumn, CosetStoragePolicy, Error, ProveWithPolicyError, ProverContext},
     poly::{
-        Coeff, EvaluationDomain, ExtendedLagrangeCoeff, Polynomial, ProverQuery,
-        commitment::PolynomialCommitmentScheme,
+        commitment::PolynomialCommitmentScheme, Coeff, EvaluationDomain, ExtendedLagrangeCoeff,
+        Polynomial, ProverQuery,
     },
     transcript::{Hashable, Transcript},
     utils::arithmetic::{eval_polynomial, parallelize},

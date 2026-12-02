@@ -1,16 +1,16 @@
 use std::{fmt::Debug, io, sync::OnceLock};
 
 use ff::{Field, PrimeField};
-use group::{Curve, Group, prime::PrimeCurveAffine};
+use group::{prime::PrimeCurveAffine, Curve, Group};
 use midnight_curves::pairing::{Engine, MultiMillerLoop};
 use rand_core::RngCore;
 
 use crate::{
     poly::{commitment::Params, kzg::bases::BasesStorage},
     utils::{
-        SerdeFormat,
         arithmetic::{g_to_lagrange, parallelize},
         helpers::ProcessedSerdeObject,
+        SerdeFormat,
     },
 };
 
@@ -963,7 +963,7 @@ mod test {
     use crate::{
         poly::{
             commitment::PolynomialCommitmentScheme,
-            kzg::{KZGCommitmentScheme, params::ParamsKZG},
+            kzg::{params::ParamsKZG, KZGCommitmentScheme},
         },
         utils::SerdeFormat,
     };
