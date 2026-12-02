@@ -26,6 +26,43 @@ use crate::plonk::CosetStoragePolicy;
 pub use crate::plonk::FixedCosetNtt;
 pub use crate::plonk::{CancelToken, ProverContext, ProverPhase, ProverPhaseGuard, ProverProfiler};
 
+/// Requested execution backend for a segmented fixed-coset batch.
+#[cfg(feature = "bench-trace-phases")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FixedCosetBackend {
+    /// Use the CPU for every residue transform.
+    #[default]
+    Cpu,
+    /// Use Vulkan with 128-thread workgroups when available.
+    Vulkan128,
+    /// Prefer 256-thread Vulkan workgroups, falling back to 128 and then CPU.
+    Vulkan256,
+}
+
+/// Storage for one column's intermediate residues before interleaving.
+#[cfg(feature = "bench-trace-phases")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FixedCosetResidueStorage {
+    /// Keep a column's residues in memory.
+    #[default]
+    Heap,
+    /// Spill the intermediate residues as well as the final column.
+    Spill,
+}
+
+/// Request-scoped configuration of segmented fixed-coset construction.
+#[cfg(feature = "bench-trace-phases")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FixedCosetPolicy {
+    /// Backend to request. An unavailable Vulkan backend falls back to CPU.
+    pub backend: FixedCosetBackend,
+    /// How to store the residues before writing the extended column.
+    pub residue_storage: FixedCosetResidueStorage,
+    /// Use k=22 residues at k=23, keeping each Vulkan buffer within its limit.
+    /// Apply this to both lanes for a matched CPU and Vulkan comparison.
+    pub fold_k23: bool,
+}
+
 /// Default minimum `k` for extended-coset spilling.
 pub const DEFAULT_COSET_SPILL_FLOOR_K: u32 = 18;
 

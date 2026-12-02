@@ -233,27 +233,20 @@ impl<F: Copy> MappedScratch<F> {
 }
 
 #[cfg(all(unix, feature = "bench-trace-phases"))]
-#[derive(Clone, Copy)]
-pub(super) enum SegmentedResidueStorage {
-    Spill,
-    Heap,
-}
-
-#[cfg(all(unix, feature = "bench-trace-phases"))]
 pub(super) fn spill_segmented_cosets<F, P>(
     spill_dir: Option<&std::path::Path>,
     inputs: &[P],
     domain: &crate::poly::EvaluationDomain<F>,
-    residue_storage: SegmentedResidueStorage,
-    ntt: &mut super::FixedCosetNtt,
+    residue_storage: crate::config::FixedCosetResidueStorage,
+    transforms: &mut crate::poly::FixedCosetTransforms,
 ) -> io::Result<MmappedPolys<F, crate::poly::ExtendedLagrangeCoeff>>
 where
     F: ff::WithSmallOrderMulGroup<3>,
     P: PolynomialRead<F, Basis = crate::poly::Coeff>,
 {
-    #[cfg(all(target_os = "android", feature = "vulkan-fixed-ntt-experiment"))]
-    let _vulkan_scope = crate::poly::vulkan_fixed::Scope;
-    let residue_len = 1usize << ntt.residue_k;
+    use crate::config::FixedCosetResidueStorage;
+
+    let residue_len = 1usize << transforms.report.residue_k;
     let extended_len = domain.extended_len();
     let residue_count = extended_len / residue_len;
     let element_bytes = std::num::NonZeroUsize::new(std::mem::size_of::<F>())
@@ -276,18 +269,17 @@ where
     };
     for input in inputs {
         let coefficients = input.values();
-        let transforms = (0..residue_count)
-            .map(|residue| domain.extended_coset_residue(coefficients, residue, ntt));
+        let residues = (0..residue_count)
+            .map(|residue| domain.extended_coset_residue(coefficients, residue, transforms));
         let column = match residue_storage {
-            SegmentedResidueStorage::Spill => {
-                let residues =
-                    spill_iter_to_disk(spill_dir, transforms, residue_count, residue_len)?;
+            FixedCosetResidueStorage::Spill => {
+                let residues = spill_iter_to_disk(spill_dir, residues, residue_count, residue_len)?;
                 interleave(&residues.views())?
             }
-            SegmentedResidueStorage::Heap => {
+            FixedCosetResidueStorage::Heap => {
                 // Retain only the current column's residues. Interleaving writes
                 // the final mapping once, with the same bounded reclaim window.
-                let residues: Vec<_> = transforms.collect();
+                let residues: Vec<_> = residues.collect();
                 interleave(&polynomial_views(&residues))?
             }
         };
@@ -799,6 +791,9 @@ mod test {
     #[cfg(all(unix, feature = "bench-trace-phases"))]
     #[test]
     fn segmented_cosets_preserve_extended_domain_order() {
+        use crate::config::{FixedCosetBackend, FixedCosetResidueStorage};
+        use crate::poly::FixedCosetTransforms;
+
         for degree in [2, 4, 8] {
             let domain = crate::poly::EvaluationDomain::<Fp>::new(degree, 5);
             let inputs: Vec<_> = (1..=2u64)
@@ -809,17 +804,21 @@ mod test {
                 })
                 .collect();
             for residue_storage in [
-                SegmentedResidueStorage::Spill,
-                SegmentedResidueStorage::Heap,
+                FixedCosetResidueStorage::Spill,
+                FixedCosetResidueStorage::Heap,
             ] {
                 for residue_k in [domain.k(), domain.k() - 1] {
-                    let mut ntt = crate::config::FixedCosetNtt {
-                        residue_k,
-                        ..Default::default()
-                    };
-                    let actual =
-                        spill_segmented_cosets(None, &inputs, &domain, residue_storage, &mut ntt)
-                            .unwrap();
+                    let mut transforms =
+                        FixedCosetTransforms::new(residue_k, FixedCosetBackend::Cpu);
+                    let actual = spill_segmented_cosets(
+                        None,
+                        &inputs,
+                        &domain,
+                        residue_storage,
+                        &mut transforms,
+                    )
+                    .unwrap();
+                    let ntt = transforms.report;
                     assert_eq!(
                         ntt.cpu_transforms,
                         inputs.len() * (domain.extended_len() >> residue_k)

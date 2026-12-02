@@ -779,7 +779,8 @@ fn plonk_api() {
 
             let prove_single = |proof_params: &ParamsKZG<Bls12>,
                                 by_set: bool,
-                                min_k|
+                                min_k,
+                                request_vulkan: bool|
              -> Result<_, ProveWithPolicyError> {
                 let storage = tempfile::tempdir().unwrap();
                 let batches = Arc::new(AtomicUsize::new(0));
@@ -801,6 +802,27 @@ fn plonk_api() {
                     dir: Some(storage.path().to_owned()),
                 })
                 .with_profiler(profiler);
+                #[cfg(all(unix, feature = "bench-trace-phases"))]
+                {
+                    use midnight_proofs::config::{
+                        FixedCosetBackend, FixedCosetPolicy, FixedCosetResidueStorage,
+                    };
+                    context = context.with_fixed_coset_policy(FixedCosetPolicy {
+                        backend: if request_vulkan {
+                            FixedCosetBackend::Vulkan256
+                        } else {
+                            FixedCosetBackend::Cpu
+                        },
+                        residue_storage: if by_set {
+                            FixedCosetResidueStorage::Spill
+                        } else {
+                            FixedCosetResidueStorage::Heap
+                        },
+                        fold_k23: false,
+                    });
+                }
+                #[cfg(not(all(unix, feature = "bench-trace-phases")))]
+                let _ = request_vulkan;
                 if by_set {
                     context = context.with_permutation_key_cosets_by_set();
                 }
@@ -831,15 +853,19 @@ fn plonk_api() {
                 #[cfg(all(unix, feature = "bench-trace-phases"))]
                 {
                     let reports = coset_batches.lock().unwrap();
-                    let segmented = min_k <= K
-                        && matches!(
-                            std::env::var("MIDNIGHT_BENCH_SEGMENTED_FIXED_COSETS").as_deref(),
-                            Ok("1" | "heap-residues")
-                        );
+                    let segmented = min_k <= K;
                     assert_eq!(reports.len(), usize::from(segmented));
                     if let Some(report) = reports.first() {
                         assert_eq!(report.residue_k, K);
                         assert!(report.cpu_transforms > 0);
+                        assert_eq!(
+                            report.vulkan_unsupported_transforms,
+                            if request_vulkan {
+                                report.cpu_transforms
+                            } else {
+                                0
+                            }
+                        );
                         assert_eq!(
                             report.vulkan_128_transforms + report.vulkan_256_transforms,
                             0
@@ -849,16 +875,26 @@ fn plonk_api() {
                 Ok((bytes, batches.load(Ordering::Relaxed)))
             };
 
-            let (all_sets, all_batches) =
-                prove_single(&params, false, 0).expect("deterministic single-circuit spill proof");
-            let (by_set, individual_batches) =
-                prove_single(&params, true, 0).expect("deterministic single-circuit spill proof");
-            let (below_floor, below_floor_batches) = prove_single(&params, true, K + 1)
+            let (all_sets, all_batches) = prove_single(&params, false, 0, false)
                 .expect("deterministic single-circuit spill proof");
-            let (below_floor_default, default_floor_batches) = prove_single(&params, false, K + 1)
+            let (by_set, individual_batches) = prove_single(&params, true, 0, false)
                 .expect("deterministic single-circuit spill proof");
-            let (ordinary_again, ordinary_batches) =
-                prove_single(&params, false, 0).expect("deterministic single-circuit spill proof");
+            let (below_floor, below_floor_batches) = prove_single(&params, true, K + 1, false)
+                .expect("deterministic single-circuit spill proof");
+            let (below_floor_default, default_floor_batches) =
+                prove_single(&params, false, K + 1, false)
+                    .expect("deterministic single-circuit spill proof");
+            let (ordinary_again, ordinary_batches) = prove_single(&params, false, 0, false)
+                .expect("deterministic single-circuit spill proof");
+            #[cfg(all(unix, feature = "bench-trace-phases"))]
+            {
+                let (fallback, _) = prove_single(&params, false, 0, true)
+                    .expect("deterministic proof using CPU fallback");
+                assert!(
+                    all_sets == fallback,
+                    "CPU fallback must preserve proof bytes"
+                );
+            }
             assert_eq!(all_batches, 1);
             assert!(individual_batches > 1);
             assert_eq!(below_floor_batches, default_floor_batches);
@@ -903,7 +939,7 @@ fn plonk_api() {
                 .unwrap();
                 let authenticated = ParamsKZG::<Bls12>::read_authenticated_companion(reader, K)
                     .expect("authenticated companion");
-                let (auth_proof, auth_batches) = prove_single(&authenticated, true, 0)
+                let (auth_proof, auth_batches) = prove_single(&authenticated, true, 0, false)
                     .expect("deterministic single-circuit spill proof");
                 assert_eq!(auth_batches, individual_batches);
                 assert!(
@@ -946,7 +982,7 @@ fn plonk_api() {
                 let lagrange_offset = u64::from_le_bytes(bytes[48..56].try_into().unwrap());
                 companion.seek(SeekFrom::Start(lagrange_offset)).unwrap();
                 companion.write_all(&[bytes[lagrange_offset as usize] ^ 1]).unwrap();
-                let result = prove_single(&authenticated, true, 0);
+                let result = prove_single(&authenticated, true, 0, false);
                 assert!(matches!(result, Err(ProveWithPolicyError::Storage(error))
                     if error.kind() == std::io::ErrorKind::InvalidData));
             }

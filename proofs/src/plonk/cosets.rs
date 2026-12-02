@@ -198,36 +198,60 @@ where
         not(target_family = "wasm")
     ))]
     if let Some(dir) = policy.spill_dir_at(domain.k()) {
-        use super::mmap_pk::{spill_segmented_cosets, SegmentedResidueStorage};
-
-        let residue_storage =
-            match std::env::var("MIDNIGHT_BENCH_SEGMENTED_FIXED_COSETS").as_deref() {
-                Ok("1") => Some(SegmentedResidueStorage::Spill),
-                Ok("heap-residues") => Some(SegmentedResidueStorage::Heap),
-                _ => None,
-            };
-        if let Some(residue_storage) = residue_storage {
+        if let Some(selection) = _context.fixed_coset_policy().or_else(legacy_fixed_coset_policy) {
             if domain.extended_len() > (1 << domain.k()) {
-                let residue_k = domain.k();
-                #[cfg(all(target_os = "android", feature = "vulkan-fixed-ntt-experiment"))]
-                let residue_k = if residue_k == 23
-                    && std::env::var("MIDNIGHT_BENCH_VULKAN_FOLD_K23").as_deref() == Ok("1")
-                {
+                let residue_k = if domain.k() == 23 && selection.fold_k23 {
                     22
                 } else {
-                    residue_k
+                    domain.k()
                 };
-                let mut ntt = super::FixedCosetNtt {
-                    residue_k,
-                    ..Default::default()
+                let (result, report) = {
+                    let mut transforms =
+                        crate::poly::FixedCosetTransforms::new(residue_k, selection.backend);
+                    let result = super::mmap_pk::spill_segmented_cosets(
+                        dir,
+                        polys,
+                        domain,
+                        selection.residue_storage,
+                        &mut transforms,
+                    );
+                    (result, transforms.report)
                 };
-                let result = spill_segmented_cosets(dir, polys, domain, residue_storage, &mut ntt);
-                _context.observe_fixed_coset_ntt(ntt);
+                _context.observe_fixed_coset_ntt(report);
                 return result.map(Cosets::from_spill);
             }
         }
     }
     build_domain_cosets(polys, domain, policy)
+}
+
+#[cfg(all(
+    unix,
+    feature = "bench-trace-phases",
+    feature = "disk-spill",
+    not(target_family = "wasm")
+))]
+fn legacy_fixed_coset_policy() -> Option<crate::config::FixedCosetPolicy> {
+    use crate::config::{FixedCosetPolicy, FixedCosetResidueStorage};
+
+    let residue_storage = match std::env::var("MIDNIGHT_BENCH_SEGMENTED_FIXED_COSETS").as_deref() {
+        Ok("1") => FixedCosetResidueStorage::Spill,
+        Ok("heap-residues") => FixedCosetResidueStorage::Heap,
+        _ => return None,
+    };
+    #[cfg(all(target_os = "android", feature = "vulkan-fixed-ntt-experiment"))]
+    let (backend, fold_k23) = (
+        crate::poly::vulkan_fixed::legacy_backend(),
+        std::env::var("MIDNIGHT_BENCH_VULKAN_FOLD_K23").as_deref() == Ok("1"),
+    );
+    #[cfg(not(all(target_os = "android", feature = "vulkan-fixed-ntt-experiment")))]
+    let (backend, fold_k23) = (crate::config::FixedCosetBackend::Cpu, false);
+
+    Some(FixedCosetPolicy {
+        backend,
+        residue_storage,
+        fold_k23,
+    })
 }
 
 pub(super) fn build_domain_cosets<F, P>(

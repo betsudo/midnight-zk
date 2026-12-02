@@ -152,6 +152,8 @@ pub struct ProverContext {
     pub(crate) cancel: Option<CancelToken>,
     profiler: Option<ProverProfiler>,
     permutation_key_cosets_by_set: bool,
+    #[cfg(feature = "bench-trace-phases")]
+    fixed_coset_policy: Option<crate::config::FixedCosetPolicy>,
 }
 
 impl ProverContext {
@@ -162,6 +164,8 @@ impl ProverContext {
             cancel: None,
             profiler: None,
             permutation_key_cosets_by_set: false,
+            #[cfg(feature = "bench-trace-phases")]
+            fixed_coset_policy: None,
         }
     }
 
@@ -187,6 +191,22 @@ impl ProverContext {
 
     pub(crate) fn permutation_key_cosets_by_set(&self) -> bool {
         self.permutation_key_cosets_by_set
+    }
+
+    /// Select how this proof builds segmented fixed cosets when its storage
+    /// policy enables disk spill and the domain has more than one residue.
+    ///
+    /// An explicit policy takes precedence over legacy benchmark environment
+    /// settings, including when it requests CPU execution.
+    #[cfg(feature = "bench-trace-phases")]
+    pub fn with_fixed_coset_policy(mut self, policy: crate::config::FixedCosetPolicy) -> Self {
+        self.fixed_coset_policy = Some(policy);
+        self
+    }
+
+    #[cfg(all(unix, feature = "bench-trace-phases", feature = "disk-spill"))]
+    pub(crate) fn fixed_coset_policy(&self) -> Option<crate::config::FixedCosetPolicy> {
+        self.fixed_coset_policy
     }
 
     /// Enter a phase when this request has profiling enabled.
