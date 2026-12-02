@@ -1,7 +1,7 @@
 [workspace]
 resolver = "2"
 
-members = ["proofs", "curves", "circuits", "aggregation", "zk_stdlib"]
+members = ["proofs", "curves", "circuits", "aggregation", "zk_stdlib", "vulkan"]
 exclude = ["third_party/blake2b_halo2", "third_party/sha3-circuit"]
 
 package = { license-file = "LICENSE" }
