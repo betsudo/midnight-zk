@@ -972,6 +972,7 @@ fn compute_nu_poly_with_policy<F: WithSmallOrderMulGroup<3>, CS: PolynomialCommi
             &fixed_polys,
             pk.vk.get_domain(),
             policy,
+            context,
         )?)
     } else {
         None
