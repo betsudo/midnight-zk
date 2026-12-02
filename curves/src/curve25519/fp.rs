@@ -546,22 +546,21 @@ impl SerdeObject for Fp {
     }
 
     fn read_raw_unchecked<R: io::Read>(reader: &mut R) -> Self {
-        let inner = [(); 4].map(|_| {
-            let mut buf = [0; 8];
-            reader.read_exact(&mut buf).unwrap();
-            u64::from_le_bytes(buf)
-        });
-        Self(inner)
+        Self::try_read_raw_unchecked(reader).expect("Could not read the raw field element.")
     }
 
-    fn read_raw<R: io::Read>(reader: &mut R) -> io::Result<Self> {
+    fn try_read_raw_unchecked<R: io::Read>(reader: &mut R) -> io::Result<Self> {
         let mut inner = [0u64; 4];
-        for limb in inner.iter_mut() {
+        for limb in &mut inner {
             let mut buf = [0; 8];
             reader.read_exact(&mut buf)?;
             *limb = u64::from_le_bytes(buf);
         }
-        let elt = Self(inner);
+        Ok(Self(inner))
+    }
+
+    fn read_raw<R: io::Read>(reader: &mut R) -> io::Result<Self> {
+        let elt = Self::try_read_raw_unchecked(reader)?;
         Self::is_less_than_modulus(&elt.0).then_some(elt).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidData,

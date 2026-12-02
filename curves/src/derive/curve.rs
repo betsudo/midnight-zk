@@ -587,8 +587,13 @@ macro_rules! new_curve_impl {
                 res
             }
             fn read_raw_unchecked<R: std::io::Read>(reader: &mut R) -> Self {
-                let [x, y, z] = [(); 3].map(|_| $base::read_raw_unchecked(reader));
-                Self { x, y, z }
+                Self::try_read_raw_unchecked(reader).expect("Could not read the raw element.")
+            }
+            fn try_read_raw_unchecked<R: std::io::Read>(reader: &mut R) -> std::io::Result<Self> {
+                let x = $base::try_read_raw_unchecked(reader)?;
+                let y = $base::try_read_raw_unchecked(reader)?;
+                let z = $base::try_read_raw_unchecked(reader)?;
+                Ok(Self { x, y, z })
             }
             fn read_raw<R: std::io::Read>(reader: &mut R) -> std::io::Result<Self> {
                 let x = $base::read_raw(reader)?;
@@ -688,8 +693,12 @@ macro_rules! new_curve_impl {
                 res
             }
             fn read_raw_unchecked<R: std::io::Read>(reader: &mut R) -> Self {
-                let [x, y] = [(); 2].map(|_| $base::read_raw_unchecked(reader));
-                Self { x, y }
+                Self::try_read_raw_unchecked(reader).expect("Could not read the raw element.")
+            }
+            fn try_read_raw_unchecked<R: std::io::Read>(reader: &mut R) -> std::io::Result<Self> {
+                let x = $base::try_read_raw_unchecked(reader)?;
+                let y = $base::try_read_raw_unchecked(reader)?;
+                Ok(Self { x, y })
             }
             fn read_raw<R: std::io::Read>(reader: &mut R) -> std::io::Result<Self> {
                 let x = $base::read_raw(reader)?;

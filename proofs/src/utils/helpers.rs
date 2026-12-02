@@ -60,7 +60,7 @@ pub(crate) fn read_f<F: PrimeField + SerdeObject, R: io::Read>(
     match format {
         SerdeFormat::Processed => <F as SerdeObject>::read_raw(reader),
         SerdeFormat::RawBytes => <F as SerdeObject>::read_raw(reader),
-        SerdeFormat::RawBytesUnchecked => Ok(<F as SerdeObject>::read_raw_unchecked(reader)),
+        SerdeFormat::RawBytesUnchecked => <F as SerdeObject>::try_read_raw_unchecked(reader),
     }
 }
 
@@ -91,7 +91,7 @@ where
                     <Self as Curve>::AffineRepr::read_raw(reader).map(|p| p.into())
                 }
                 SerdeFormat::RawBytesUnchecked => {
-                    Ok(<Self as Curve>::AffineRepr::read_raw_unchecked(reader).into())
+                    <Self as Curve>::AffineRepr::try_read_raw_unchecked(reader).map(Into::into)
                 }
             }
         }
@@ -198,10 +198,47 @@ mod polynomial_slice_tests {
             decoded.iter().map(|poly| &poly.values).collect::<Vec<_>>(),
             polynomials.iter().map(|poly| &poly.values).collect::<Vec<_>>()
         );
-        assert!(read_polynomial_vec::<_, Fq, LagrangeCoeff>(
-            &mut &bytes[..bytes.len() - 1],
-            SerdeFormat::RawBytes,
-        )
-        .is_err());
+        for format in [SerdeFormat::RawBytes, SerdeFormat::RawBytesUnchecked] {
+            let error =
+                read_polynomial_vec::<_, Fq, LagrangeCoeff>(&mut &bytes[..bytes.len() - 1], format)
+                    .unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
+        }
+    }
+}
+
+#[cfg(test)]
+mod raw_read_tests {
+    use std::io::{self, Read};
+
+    use group::Group;
+    use midnight_curves::{Fq, G1Projective};
+
+    use super::{read_f, ProcessedSerdeObject, SerdeFormat};
+
+    #[test]
+    fn raw_unchecked_reads_preserve_io_errors() {
+        struct ErrorReader;
+        impl Read for ErrorReader {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::from(io::ErrorKind::PermissionDenied))
+            }
+        }
+
+        let format = SerdeFormat::RawBytesUnchecked;
+        let error = read_f::<Fq, _>(&mut ErrorReader, format).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+
+        let point = G1Projective::generator();
+        let mut bytes = Vec::new();
+        point.write(&mut bytes, format).unwrap();
+        assert_eq!(
+            G1Projective::read(&mut bytes.as_slice(), format).unwrap(),
+            point,
+        );
+        let error = G1Projective::read(&mut &bytes[..bytes.len() - 1], format).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+        let error = G1Projective::read(&mut ErrorReader, format).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
     }
 }

@@ -26,6 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 * Preserve key decoding and transcript errors when the prover uses mapped storage.
+* Propagate short reads and I/O errors for raw unchecked proving-key fields and commitments.
 
 ### Removed
 

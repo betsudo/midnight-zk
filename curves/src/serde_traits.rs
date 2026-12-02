@@ -29,6 +29,14 @@ pub trait SerdeObject: Sized {
     /// and needs to be reloaded as quickly as possible.
     fn read_raw_unchecked<R: Read>(reader: &mut R) -> Self;
 
+    /// Read previously authenticated raw bytes, propagating I/O errors.
+    /// Implementations may skip value validation as in
+    /// [`SerdeObject::from_raw_bytes_unchecked`]. The default uses the checked
+    /// decoder to support existing implementations without a new requirement.
+    fn try_read_raw_unchecked<R: Read>(reader: &mut R) -> io::Result<Self> {
+        Self::read_raw(reader)
+    }
+
     /// Read the internal memory representation from a reader.
     fn read_raw<R: Read>(reader: &mut R) -> io::Result<Self>;
 

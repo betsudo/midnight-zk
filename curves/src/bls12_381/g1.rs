@@ -438,10 +438,18 @@ impl SerdeObject for G1Affine {
     }
 
     fn read_raw_unchecked<R: Read>(reader: &mut R) -> Self {
+        Self::try_read_raw_unchecked(reader).expect("Could not read the raw point.")
+    }
+
+    fn try_read_raw_unchecked<R: Read>(reader: &mut R) -> std::io::Result<Self> {
         let mut buf = [0u8; UNCOMPRESSED_SIZE];
-        reader.read_exact(&mut buf).expect("Could not read from buffer.");
-        Self::from_uncompressed_unchecked(&buf)
-            .expect("from_uncompressed_unchecked should return a point.")
+        reader.read_exact(&mut buf)?;
+        Option::from(Self::from_uncompressed_unchecked(&buf)).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Invalid raw point encoding",
+            )
+        })
     }
 
     fn read_raw<R: Read>(reader: &mut R) -> std::io::Result<Self> {

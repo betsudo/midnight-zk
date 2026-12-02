@@ -910,11 +910,13 @@ impl SerdeObject for Fp {
     // Don't call this method with untrusted input. No checks performed before
     // unsafe block.
     fn read_raw_unchecked<R: std::io::Read>(reader: &mut R) -> Self {
+        Self::try_read_raw_unchecked(reader).unwrap_or_else(|_| panic!("Expected {} bytes.", SIZE))
+    }
+
+    fn try_read_raw_unchecked<R: std::io::Read>(reader: &mut R) -> std::io::Result<Self> {
         let mut bytes = [0u8; SIZE];
-        reader
-            .read_exact(&mut bytes)
-            .unwrap_or_else(|_| panic!("Expected {} bytes.", SIZE));
-        Self::from_raw_bytes_unchecked(&bytes)
+        reader.read_exact(&mut bytes)?;
+        Ok(Self::from_raw_bytes_unchecked(&bytes))
     }
 
     fn read_raw<R: std::io::Read>(reader: &mut R) -> std::io::Result<Self> {

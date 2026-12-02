@@ -161,8 +161,12 @@ macro_rules! impl_tower2 {
                 res
             }
             fn read_raw_unchecked<R: std::io::Read>(reader: &mut R) -> Self {
-                let [c0, c1] = [(); 2].map(|_| $base::read_raw_unchecked(reader));
-                Self { c0, c1 }
+                Self::try_read_raw_unchecked(reader).expect("Could not read the raw element.")
+            }
+            fn try_read_raw_unchecked<R: std::io::Read>(reader: &mut R) -> std::io::Result<Self> {
+                let c0 = $base::try_read_raw_unchecked(reader)?;
+                let c1 = $base::try_read_raw_unchecked(reader)?;
+                Ok(Self { c0, c1 })
             }
             fn read_raw<R: std::io::Read>(reader: &mut R) -> std::io::Result<Self> {
                 let c0 = $base::read_raw(reader)?;
