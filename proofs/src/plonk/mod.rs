@@ -714,8 +714,8 @@ where
         (0..count).map(|_| Polynomial::<F, LagrangeCoeff>::read(reader, format)),
         count,
         width,
-    )
-    .map_err(storage_error)?;
+        storage_error,
+    )?;
     let coefficients = {
         let views = evaluations.views();
         mmap_pk::spill_iter_to_disk(

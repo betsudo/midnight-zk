@@ -16,6 +16,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 * Keep workspace-internal dependencies usable by downstream Git consumers while preserving local path development.
 * Share polynomial encoding across owned and mapped storage, stream derived cosets under the native policy, and bound the native Pippenger fallback to avoid proof-size-dependent scratch growth.
 
+### Fixed
+* Preserve key decoding and transcript errors when the prover uses mapped storage.
+
 ### Removed
 
 ## [0.8.2]

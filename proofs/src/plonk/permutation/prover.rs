@@ -192,7 +192,7 @@ impl Argument {
             };
 
             // Hash the permutation product commitment
-            transcript.write(&permutation_product_commitment)?;
+            transcript.write(&permutation_product_commitment).map_err(Error::from)?;
 
             // Store each finished set before allocating the next product.
             let _span = context.map(|context| context.span("permutation.spill"));

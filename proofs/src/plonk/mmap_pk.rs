@@ -548,7 +548,13 @@ where
     F: Copy,
     I: IntoIterator<Item = Polynomial<F, B>>,
 {
-    spill_try_iter_to_disk(spill_dir, polys.into_iter().map(Ok), n_polys, n_per_poly)
+    spill_try_iter_to_disk(
+        spill_dir,
+        polys.into_iter().map(Ok),
+        n_polys,
+        n_per_poly,
+        |error| error,
+    )
 }
 
 #[cfg(all(unix, feature = "bench-trace-phases"))]
@@ -596,11 +602,13 @@ fn reclaim_spill_pages(
 }
 
 /// Map columns produced one at a time by a fallible decoder.
+/// Apply the error mapper only to failures from the temporary backing.
 pub(crate) fn spill_try_iter_to_disk<F, B, I>(
     spill_dir: Option<&std::path::Path>,
     polys: I,
     n_polys: usize,
     n_per_poly: usize,
+    map_storage_error: impl Fn(io::Error) -> io::Error,
 ) -> io::Result<MmappedPolys<F, B>>
 where
     F: Copy,
@@ -621,7 +629,7 @@ where
     let total_bytes = total_elems
         .checked_mul(elem_size)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "spill byte count overflows"))?;
-    let mut tmp = make_tempfile(spill_dir)?;
+    let mut tmp = make_tempfile(spill_dir).map_err(&map_storage_error)?;
 
     if total_bytes == 0 {
         if iter.next().is_some() {
@@ -636,16 +644,17 @@ where
         });
     }
 
-    reserve_spill_file(&mut tmp, total_bytes)?;
+    reserve_spill_file(&mut tmp, total_bytes).map_err(&map_storage_error)?;
     // SAFETY: the file is exclusively owned and has exactly `total_bytes`.
     #[allow(unsafe_code)]
-    let mut mmap = unsafe { memmap2::MmapOptions::new().len(total_bytes).map_mut(&tmp)? };
+    let mut mmap = unsafe { memmap2::MmapOptions::new().len(total_bytes).map_mut(&tmp) }
+        .map_err(&map_storage_error)?;
     let base_ptr = mmap.as_mut_ptr().cast::<F>();
     if !base_ptr.is_aligned() {
-        return Err(io::Error::new(
+        return Err(map_storage_error(io::Error::new(
             io::ErrorKind::InvalidData,
             "spill mapping is misaligned for polynomial elements",
-        ));
+        )));
     }
     #[cfg(all(unix, feature = "bench-trace-phases"))]
     let reclaim_pages = std::env::var("MIDNIGHT_BENCH_RECLAIM_SPILL_PAGES").as_deref() == Ok("1");
@@ -698,7 +707,8 @@ where
             }
             #[cfg(all(unix, feature = "bench-trace-phases"))]
             if reclaim_pages {
-                reclaim_spill_pages(&tmp, &mmap, start * elem_size, values.len() * elem_size)?;
+                reclaim_spill_pages(&tmp, &mmap, start * elem_size, values.len() * elem_size)
+                    .map_err(&map_storage_error)?;
             }
         }
         written_polys += 1;
@@ -710,8 +720,8 @@ where
         ));
     }
 
-    mmap.flush()?;
-    let mmap_arc = Arc::new(mmap.make_read_only()?);
+    mmap.flush().map_err(&map_storage_error)?;
+    let mmap_arc = Arc::new(mmap.make_read_only().map_err(map_storage_error)?);
     #[cfg(any(feature = "bench-internal", feature = "bench-trace-phases"))]
     if matches!(
         std::env::var("MIDNIGHT_BENCH_TRACE_SPILL_BYTES").as_deref(),

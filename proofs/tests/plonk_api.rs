@@ -1,7 +1,15 @@
 #![allow(clippy::many_single_char_names)]
 #![allow(clippy::op_ref)]
 
-use std::{hash::Hash, marker::PhantomData};
+use std::{
+    hash::Hash,
+    io,
+    marker::PhantomData,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+};
 
 use assert_matches::assert_matches;
 use blake2b_simd::State;
@@ -16,7 +24,7 @@ use midnight_proofs::{
         create_proof as create_plonk_proof, create_proof_with_context, keygen_pk, keygen_vk,
         keygen_vk_with_k, prepare as prepare_plonk_proof, Advice, CancelToken, Circuit, Column,
         ConstraintSystem, Constraints, CosetStoragePolicy, Error, Fixed, ProveWithPolicyError,
-        ProverContext, ProvingKey, TableColumn, VerifyingKey,
+        ProverContext, ProverPhase, ProverProfiler, ProvingKey, TableColumn, VerifyingKey,
     },
     poly::{
         commitment::{Guard, PolynomialCommitmentScheme},
@@ -27,6 +35,62 @@ use midnight_proofs::{
     utils::{arithmetic::Field, rational::Rational},
 };
 use rand_core::{CryptoRng, OsRng, RngCore};
+
+#[derive(Clone)]
+struct FailingTranscript {
+    inner: CircuitTranscript<State>,
+    fail_next: Arc<AtomicBool>,
+    fail_at: usize,
+    writes: usize,
+}
+
+impl Transcript for FailingTranscript {
+    type Hash = <CircuitTranscript<State> as Transcript>::Hash;
+
+    fn init() -> Self {
+        Self {
+            inner: CircuitTranscript::init(),
+            fail_next: Arc::new(AtomicBool::new(false)),
+            fail_at: usize::MAX,
+            writes: 0,
+        }
+    }
+
+    fn init_from_bytes(bytes: &[u8]) -> Self {
+        Self {
+            inner: CircuitTranscript::init_from_bytes(bytes),
+            ..Self::init()
+        }
+    }
+
+    fn squeeze_challenge<T: Sampleable<Self::Hash>>(&mut self) -> T {
+        self.inner.squeeze_challenge()
+    }
+
+    fn common<T: Hashable<Self::Hash>>(&mut self, input: &T) -> io::Result<()> {
+        self.inner.common(input)
+    }
+
+    fn read<T: Hashable<Self::Hash>>(&mut self) -> io::Result<T> {
+        self.inner.read()
+    }
+
+    fn write<T: Hashable<Self::Hash>>(&mut self, input: &T) -> io::Result<()> {
+        self.writes += 1;
+        if self.fail_next.load(Ordering::Relaxed) || self.writes == self.fail_at {
+            return Err(io::Error::other("permutation transcript write failed"));
+        }
+        self.inner.write(input)
+    }
+
+    fn finalize(self) -> Vec<u8> {
+        self.inner.finalize()
+    }
+
+    fn assert_empty(&mut self) -> io::Result<()> {
+        self.inner.assert_empty()
+    }
+}
 
 #[test]
 fn plonk_api() {
@@ -611,6 +675,47 @@ fn plonk_api() {
     .expect("another request remains active");
     let mut active_verify =
         CircuitTranscript::<State>::init_from_bytes(&active_transcript.finalize());
+    let mut failing = FailingTranscript::init();
+    let fail_next = Arc::clone(&failing.fail_next);
+    let context = ProverContext::default().with_profiler(ProverProfiler::new(move |phase| {
+        if phase == ProverPhase::End("permutation.ifft") {
+            fail_next.store(true, Ordering::Relaxed);
+        }
+    }));
+    let error = create_proof_with_context::<Scalar, Scheme, _, _>(
+        &context,
+        &params,
+        &pk,
+        std::slice::from_ref(&circuit),
+        #[cfg(feature = "committed-instances")]
+        0,
+        &[&[&[instance]]],
+        &mut failing,
+        rng,
+    )
+    .expect_err("the permutation commitment's transcript write must fail");
+    assert!(matches!(
+        error,
+        ProveWithPolicyError::Proof(Error::Transcript(_))
+    ));
+
+    let mut legacy_failing = FailingTranscript {
+        fail_at: failing.writes,
+        ..FailingTranscript::init()
+    };
+    let error = create_plonk_proof::<Scalar, Scheme, _, _>(
+        &params,
+        &pk,
+        std::slice::from_ref(&circuit),
+        #[cfg(feature = "committed-instances")]
+        0,
+        &[&[&[instance]]],
+        &mut legacy_failing,
+        rng,
+    )
+    .expect_err("the legacy proof API must report the same transcript error");
+    assert!(matches!(error, Error::Transcript(_)));
+
     let verifier = prepare_plonk_proof(
         pk.get_vk(),
         #[cfg(feature = "committed-instances")]
@@ -681,17 +786,28 @@ fn plonk_api() {
         assert!(storage_error
             .get_ref()
             .is_some_and(|cause| cause.is::<midnight_proofs::plonk::MappedKeyStorageFailure>()));
-        let malformed_error = ProvingKey::<Scalar, Scheme>::read_mapped::<_, MyCircuit<Scalar>>(
-            &mut &key_bytes[..1],
-            SerdeFormat::RawBytes,
-            #[cfg(feature = "circuit-params")]
-            (),
-            Some(private_dir.path()),
-        )
-        .expect_err("truncated supplied key must fail decoding");
-        assert!(!malformed_error
-            .get_ref()
-            .is_some_and(|cause| cause.is::<midnight_proofs::plonk::MappedKeyStorageFailure>()));
+        let fixed_count_offset = pk.get_vk().bytes_length(SerdeFormat::RawBytes);
+        let first_fixed = fixed_count_offset + 4;
+        let fixed_count =
+            u32::from_be_bytes(key_bytes[fixed_count_offset..first_fixed].try_into().unwrap());
+        assert!(fixed_count > 0);
+        let polynomial_bytes = 4 + (1 << K) * std::mem::size_of::<Scalar>();
+        let first_permutation = first_fixed + fixed_count as usize * polynomial_bytes + 4;
+        for len in [1, first_fixed + 5, first_permutation + 5] {
+            let malformed_error =
+                ProvingKey::<Scalar, Scheme>::read_mapped::<_, MyCircuit<Scalar>>(
+                    &mut &key_bytes[..len],
+                    SerdeFormat::RawBytes,
+                    #[cfg(feature = "circuit-params")]
+                    (),
+                    Some(private_dir.path()),
+                )
+                .expect_err("truncated supplied key must fail decoding");
+            assert_eq!(malformed_error.kind(), io::ErrorKind::UnexpectedEof);
+            assert!(!malformed_error.get_ref().is_some_and(|cause| {
+                cause.is::<midnight_proofs::plonk::MappedKeyStorageFailure>()
+            }));
+        }
         assert_eq!(pk.bytes_length(SerdeFormat::RawBytes), key_bytes.len());
         let mapped = ProvingKey::<Scalar, Scheme>::read_mapped::<_, MyCircuit<Scalar>>(
             &mut key_bytes.as_slice(),
