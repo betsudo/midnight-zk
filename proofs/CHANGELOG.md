@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 * Add CPU benchmark phase profiling and opt-in streamed key and bounded scratch paths for the Ledger 9 mobile fixture.
 ### Added
+* Add bounded authenticated reads for staged native SRS companions. The caller supplies the companion length and manifest digest from trusted artifact metadata.
 * Add opt-in `native-memory` proving with explicit per-request mapped SRS/key and coset storage policies, and request-local cancellation. Default proving remains heap-backed and serialized key/SRS formats remain compatible with 0.8.2.
 * Add published-source SRS format coverage and native storage policy tests.
 
