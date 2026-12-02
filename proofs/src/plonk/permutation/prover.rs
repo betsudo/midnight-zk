@@ -7,11 +7,11 @@ use rand_core::{CryptoRng, RngCore};
 use super::{super::circuit::Any, Argument, ProvingKey};
 use crate::{
     plonk::{
-        self, CosetStoragePolicy, Error, ProveWithPolicyError, ProverContext, cosets::TraceColumn,
+        self, cosets::TraceColumn, CosetStoragePolicy, Error, ProveWithPolicyError, ProverContext,
     },
     poly::{
-        Coeff, LagrangeCoeff, PolynomialView, ProverQuery, Rotation,
-        commitment::PolynomialCommitmentScheme,
+        commitment::PolynomialCommitmentScheme, Coeff, LagrangeCoeff, PolynomialView, ProverQuery,
+        Rotation,
     },
     transcript::{Hashable, Transcript},
     utils::arithmetic::{eval_polynomial, parallelize},

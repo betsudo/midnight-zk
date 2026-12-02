@@ -881,7 +881,8 @@ fn plonk_api() {
                 ..circuit.clone()
             };
             let empty = parity_circuit.without_witnesses();
-            let parity_vk = keygen_vk::<_, Scheme, _>(&params, &empty).expect("parity verifying key");
+            let parity_vk =
+                keygen_vk::<_, Scheme, _>(&params, &empty).expect("parity verifying key");
             let parity_key = keygen_pk(parity_vk, &empty).expect("parity proving key");
             let parity_key = ProvingKey::<Scalar, Scheme>::read_mapped::<_, MyCircuit<Scalar>>(
                 &mut parity_key.to_bytes(SerdeFormat::RawBytes).as_slice(),
@@ -892,7 +893,10 @@ fn plonk_api() {
             )
             .expect("parity mapped key");
 
-            let prove_single = |proof_params: &ParamsKZG<Bls12>, by_set: bool, min_k| -> Result<_, ProveWithPolicyError> {
+            let prove_single = |proof_params: &ParamsKZG<Bls12>,
+                                by_set: bool,
+                                min_k|
+             -> Result<_, ProveWithPolicyError> {
                 let storage = tempfile::tempdir().unwrap();
                 let batches = Arc::new(AtomicUsize::new(0));
                 let observed = Arc::clone(&batches);
@@ -952,33 +956,49 @@ fn plonk_api() {
                     if let Some(report) = reports.first() {
                         assert_eq!(report.residue_k, K);
                         assert!(report.cpu_transforms > 0);
-                        assert_eq!(report.vulkan_128_transforms + report.vulkan_256_transforms, 0);
+                        assert_eq!(
+                            report.vulkan_128_transforms + report.vulkan_256_transforms,
+                            0
+                        );
                     }
                 }
                 Ok((bytes, batches.load(Ordering::Relaxed)))
             };
 
-            let (all_sets, all_batches) = prove_single(&params, false, 0).expect("deterministic single-circuit spill proof");
-            let (by_set, individual_batches) = prove_single(&params, true, 0).expect("deterministic single-circuit spill proof");
-            let (below_floor, below_floor_batches) = prove_single(&params, true, K + 1).expect("deterministic single-circuit spill proof");
-            let (below_floor_default, default_floor_batches) = prove_single(&params, false, K + 1).expect("deterministic single-circuit spill proof");
-            let (ordinary_again, ordinary_batches) = prove_single(&params, false, 0).expect("deterministic single-circuit spill proof");
+            let (all_sets, all_batches) =
+                prove_single(&params, false, 0).expect("deterministic single-circuit spill proof");
+            let (by_set, individual_batches) =
+                prove_single(&params, true, 0).expect("deterministic single-circuit spill proof");
+            let (below_floor, below_floor_batches) = prove_single(&params, true, K + 1)
+                .expect("deterministic single-circuit spill proof");
+            let (below_floor_default, default_floor_batches) = prove_single(&params, false, K + 1)
+                .expect("deterministic single-circuit spill proof");
+            let (ordinary_again, ordinary_batches) =
+                prove_single(&params, false, 0).expect("deterministic single-circuit spill proof");
             assert_eq!(all_batches, 1);
             assert!(individual_batches > 1);
             assert_eq!(below_floor_batches, default_floor_batches);
             assert!(below_floor_batches <= 1);
             assert_eq!(ordinary_batches, 1);
-            assert!(all_sets == by_set, "per-set spill must preserve proof bytes");
-            assert!(below_floor == below_floor_default, "below-floor opt-in must be inert");
-            assert!(all_sets == ordinary_again, "opt-in must be scoped to its request");
+            assert!(
+                all_sets == by_set,
+                "per-set spill must preserve proof bytes"
+            );
+            assert!(
+                below_floor == below_floor_default,
+                "below-floor opt-in must be inert"
+            );
+            assert!(
+                all_sets == ordinary_again,
+                "opt-in must be scoped to its request"
+            );
 
             #[cfg(feature = "native-memory")]
             {
                 use std::io::Write as _;
+
                 use midnight_proofs::poly::kzg::authenticated_srs::AuthenticatedSrsReader;
-                let digest = |bytes: &[u8]| {
-                    blake2b_simd::Params::new().hash_length(32).hash(bytes)
-                };
+                let digest = |bytes: &[u8]| blake2b_simd::Params::new().hash_length(32).hash(bytes);
                 let mut bytes = Vec::new();
                 params.write_mmap_companion(&mut bytes).unwrap();
                 // This small synthetic fixture fits in one 4 MiB manifest chunk.
@@ -995,12 +1015,17 @@ fn plonk_api() {
                     manifest_file.reopen().unwrap(),
                     bytes.len() as u64,
                     digest(&manifest).as_bytes().try_into().unwrap(),
-                ).unwrap();
+                )
+                .unwrap();
                 let authenticated = ParamsKZG::<Bls12>::read_authenticated_companion(reader, K)
                     .expect("authenticated companion");
-                let (auth_proof, auth_batches) = prove_single(&authenticated, true, 0).expect("deterministic single-circuit spill proof");
+                let (auth_proof, auth_batches) = prove_single(&authenticated, true, 0)
+                    .expect("deterministic single-circuit spill proof");
                 assert_eq!(auth_batches, individual_batches);
-                assert!(auth_proof == by_set, "authenticated SRS preserves the verified proof bytes");
+                assert!(
+                    auth_proof == by_set,
+                    "authenticated SRS preserves the verified proof bytes"
+                );
 
                 // Move both G2 records to the second manifest chunk, so
                 // opening the companion releases the G1 snapshot before a
@@ -1030,7 +1055,8 @@ fn plonk_api() {
                     manifest_file.reopen().unwrap(),
                     bytes.len() as u64,
                     digest(&manifest).as_bytes().try_into().unwrap(),
-                ).unwrap();
+                )
+                .unwrap();
                 let authenticated = ParamsKZG::<Bls12>::read_authenticated_companion(reader, K)
                     .expect("authenticated companion");
                 let lagrange_offset = u64::from_le_bytes(bytes[48..56].try_into().unwrap());
@@ -1039,9 +1065,7 @@ fn plonk_api() {
                 let result = prove_single(&authenticated, true, 0);
                 assert!(matches!(result, Err(ProveWithPolicyError::Storage(error))
                     if error.kind() == std::io::ErrorKind::InvalidData));
-
             }
-
         }
 
         let missing_spill_dir = tempfile::tempdir().unwrap().path().join("missing-spill");

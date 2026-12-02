@@ -1980,7 +1980,8 @@ pub fn setup_pk<R: Relation>(relation: &R, vk: &MidnightVK) -> MidnightPK<R> {
     setup_pk_with_cosets(relation, vk, true)
 }
 
-/// Generate a key for a relation with an explicit fixed/permutation coset cache policy.
+/// Generate a key for a relation with an explicit fixed/permutation coset cache
+/// policy.
 pub fn setup_pk_with_cosets<R: Relation>(
     relation: &R,
     vk: &MidnightVK,

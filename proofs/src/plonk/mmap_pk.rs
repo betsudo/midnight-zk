@@ -280,7 +280,8 @@ where
             .map(|residue| domain.extended_coset_residue(coefficients, residue, ntt));
         let column = match residue_storage {
             SegmentedResidueStorage::Spill => {
-                let residues = spill_iter_to_disk(spill_dir, transforms, residue_count, residue_len)?;
+                let residues =
+                    spill_iter_to_disk(spill_dir, transforms, residue_count, residue_len)?;
                 interleave(&residues.views())?
             }
             SegmentedResidueStorage::Heap => {

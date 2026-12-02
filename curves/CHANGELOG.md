@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://book.async.rs/overview
 
 ## [Unreleased]
 
+* Clarify the partitioned FFT twiddle-table documentation.
+
 * Add an opt-in factored CPU transform for memory-constrained benchmark domains.
 ### Added
 

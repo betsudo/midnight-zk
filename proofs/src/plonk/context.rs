@@ -68,7 +68,8 @@ pub struct FixedCosetNtt {
     pub vulkan_128_transforms: usize,
     /// Number of completed Vulkan transforms with 256-thread workgroups.
     pub vulkan_256_transforms: usize,
-    /// 256-thread context initializations that fell back to the 128-thread configuration.
+    /// 256-thread context initializations that fell back to the 128-thread
+    /// configuration.
     pub vulkan_workgroup_fallbacks: usize,
     /// Failed 128-thread context initializations.
     pub vulkan_initialization_failures: usize,
@@ -93,7 +94,8 @@ impl std::fmt::Debug for ProverProfiler {
 }
 
 impl ProverProfiler {
-    /// Create an observer that can be shared by one request and its parameter loader.
+    /// Create an observer that can be shared by one request and its parameter
+    /// loader.
     pub fn new(observe: impl Fn(ProverPhase) + Send + Sync + 'static) -> Self {
         Self {
             phase: Arc::new(observe),
@@ -205,10 +207,8 @@ impl ProverContext {
 
     #[cfg(all(unix, feature = "bench-trace-phases", feature = "disk-spill"))]
     pub(crate) fn observe_fixed_coset_ntt(&self, report: FixedCosetNtt) {
-        if let Some(observe) = self
-            .profiler
-            .as_ref()
-            .and_then(|profiler| profiler.fixed_coset_ntt.as_ref())
+        if let Some(observe) =
+            self.profiler.as_ref().and_then(|profiler| profiler.fixed_coset_ntt.as_ref())
         {
             observe(report);
         }
