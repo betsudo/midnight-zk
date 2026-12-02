@@ -96,8 +96,15 @@ static bool new_buffer(Context *c, Buffer *buffer, VkDeviceSize bytes) {
 fail:
     return false;
 }
-Context *midnight_vk_open(unsigned log_n, const void *twiddles) {
+Context *midnight_vk_open(unsigned log_n, const void *twiddles, unsigned local_size) {
     if (log_n < 12u || log_n > 22u || !twiddles) return NULL;
+    const uint32_t *shader_code;
+    size_t shader_bytes;
+    switch (local_size) {
+        case 128: shader_code = NTT_SHADER_128; shader_bytes = sizeof(NTT_SHADER_128); break;
+        case 256: shader_code = NTT_SHADER_256; shader_bytes = sizeof(NTT_SHADER_256); break;
+        default: return NULL;
+    }
     Context *c = calloc(1, sizeof(*c));
     if (!c) return NULL;
     c->log_n = log_n;
@@ -126,8 +133,8 @@ Context *midnight_vk_open(unsigned log_n, const void *twiddles) {
             properties.limits.maxStorageBufferRange < bytes ||
             properties.limits.maxComputeSharedMemorySize < 16384u ||
             properties.limits.maxComputeWorkGroupCount[0] < ((1u << log_n) >> 9u) ||
-            properties.limits.maxComputeWorkGroupSize[0] < 128u ||
-            properties.limits.maxComputeWorkGroupInvocations < 128u) continue;
+            properties.limits.maxComputeWorkGroupSize[0] < local_size ||
+            properties.limits.maxComputeWorkGroupInvocations < local_size) continue;
         uint32_t families = 0;
         VkQueueFamilyProperties queues[32];
         vkGetPhysicalDeviceQueueFamilyProperties(devices[i], &families, NULL);
@@ -172,7 +179,7 @@ Context *midnight_vk_open(unsigned log_n, const void *twiddles) {
     };
     CHECK(vkCreatePipelineLayout(c->device, &layout, NULL, &c->layout));
     VkShaderModuleCreateInfo shader = {
-        .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = sizeof(NTT_SHADER), .pCode = NTT_SHADER,
+        .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = shader_bytes, .pCode = shader_code,
     };
     CHECK(vkCreateShaderModule(c->device, &shader, NULL, &c->shader));
     VkComputePipelineCreateInfo pipeline = {
@@ -242,9 +249,9 @@ Context *midnight_vk_open(unsigned log_n, const void *twiddles) {
     CHECK(vkEndCommandBuffer(c->command));
     VkFenceCreateInfo fence = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
     CHECK(vkCreateFence(c->device, &fence, NULL, &c->fence));
-    fprintf(stderr, "midnight_vulkan_open device=\"%s\" k=%u bytes=%llu passes=%u\n",
+    fprintf(stderr, "midnight_vulkan_open device=\"%s\" k=%u bytes=%llu passes=%u localSize=%u\n",
         properties.deviceName, log_n,
-        (unsigned long long)(c->vectors[0].allocated + c->vectors[1].allocated + c->twiddles.allocated), passes);
+        (unsigned long long)(c->vectors[0].allocated + c->vectors[1].allocated + c->twiddles.allocated), passes, local_size);
     return c;
 fail:
     midnight_vk_close(c);

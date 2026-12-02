@@ -76,7 +76,10 @@ Fr fr_mul(Fr a, Fr b) {
     return reduce_once(t);
 }
 
-layout(local_size_x = 128) in;
+#ifndef NTT_LOCAL_SIZE
+#define NTT_LOCAL_SIZE 128
+#endif
+layout(local_size_x = NTT_LOCAL_SIZE) in;
 layout(set = 0, binding = 0, std430) readonly buffer Input { Fr x[]; };
 layout(set = 0, binding = 1, std430) writeonly buffer Output { Fr y[]; };
 layout(set = 0, binding = 2, std430) readonly buffer Twiddles { Fr tw[]; };
@@ -113,7 +116,7 @@ void main() {
     uint lid = gl_LocalInvocationID.x;
     uint stride_log = pc.log_n - d;
 
-    for (uint l = lid; l < e; l += 128u) {
+    for (uint l = lid; l < e; l += NTT_LOCAL_SIZE) {
         uint t = l >> lg;
         uint j = j0 + (l & gmask);
         Fr value = x[j + (t << stride_log)];
@@ -129,7 +132,7 @@ void main() {
     barrier();
     for (uint s = d; s != 0u; --s) {
         uint h = 1u << (s - 1u);
-        for (uint b = lid; b < e / 2u; b += 128u) {
+        for (uint b = lid; b < e / 2u; b += NTT_LOCAL_SIZE) {
             uint column = b & gmask;
             uint bb = b >> lg;
             uint j = bb & (h - 1u);
@@ -145,7 +148,7 @@ void main() {
         }
         barrier();
     }
-    for (uint l = lid; l < e; l += 128u) {
+    for (uint l = lid; l < e; l += NTT_LOCAL_SIZE) {
         uint g = lp < lg ? l >> d : l & gmask;
         uint r = lp < lg ? l & ((1u << d) - 1u) : l >> lg;
         uint j = j0 + g;
