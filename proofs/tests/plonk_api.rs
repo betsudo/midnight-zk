@@ -965,8 +965,12 @@ fn plonk_api() {
                 let mut manifest = b"MNSRSH01".to_vec();
                 manifest.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
                 manifest.extend_from_slice(digest(&bytes).as_bytes());
-                let reader = AuthenticatedSrsReader::open(
-                    companion.reopen().unwrap(), &manifest,
+                let mut manifest_file = tempfile::NamedTempFile::new().unwrap();
+                manifest_file.write_all(&manifest).unwrap();
+                let reader = AuthenticatedSrsReader::open_staged(
+                    companion.reopen().unwrap(),
+                    manifest_file.reopen().unwrap(),
+                    bytes.len() as u64,
                     digest(&manifest).as_bytes().try_into().unwrap(),
                 ).unwrap();
                 let authenticated = ParamsKZG::<Bls12>::read_authenticated_companion(reader, K)
@@ -996,8 +1000,12 @@ fn plonk_api() {
                 for chunk in bytes.chunks(CHUNK_BYTES) {
                     manifest.extend_from_slice(digest(chunk).as_bytes());
                 }
-                let reader = AuthenticatedSrsReader::open(
-                    companion.reopen().unwrap(), &manifest,
+                let mut manifest_file = tempfile::NamedTempFile::new().unwrap();
+                manifest_file.write_all(&manifest).unwrap();
+                let reader = AuthenticatedSrsReader::open_staged(
+                    companion.reopen().unwrap(),
+                    manifest_file.reopen().unwrap(),
+                    bytes.len() as u64,
                     digest(&manifest).as_bytes().try_into().unwrap(),
                 ).unwrap();
                 let authenticated = ParamsKZG::<Bls12>::read_authenticated_companion(reader, K)

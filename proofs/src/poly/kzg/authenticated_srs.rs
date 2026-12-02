@@ -19,6 +19,10 @@ fn digest(bytes: &[u8]) -> [u8; DIGEST_BYTES] {
         .expect("BLAKE2b-256 digest")
 }
 
+fn manifest_digest_bytes(file_len: u64) -> u64 {
+    file_len.div_ceil(CHUNK_BYTES as u64) * DIGEST_BYTES as u64
+}
+
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
@@ -39,6 +43,42 @@ pub struct AuthenticatedSrsReader {
 }
 
 impl AuthenticatedSrsReader {
+    /// Open an authenticated companion and its manifest from regular files.
+    ///
+    /// Both the expected companion length and manifest digest must come from
+    /// trusted release metadata. The expected length bounds the manifest
+    /// allocation before any manifest bytes are read. Only authenticated SRS
+    /// bytes reach the reader's caller.
+    pub fn open_staged(
+        file: File,
+        mut manifest: File,
+        expected_file_len: u64,
+        expected_manifest_digest: [u8; DIGEST_BYTES],
+    ) -> io::Result<Self> {
+        let file_metadata = file.metadata()?;
+        if expected_file_len == 0
+            || !file_metadata.is_file()
+            || file_metadata.len() != expected_file_len
+        {
+            return Err(invalid("SRS file type or length mismatch"));
+        }
+        let length = HEADER_BYTES as u64 + manifest_digest_bytes(expected_file_len);
+        let manifest_metadata = manifest.metadata()?;
+        if !manifest_metadata.is_file() || manifest_metadata.len() != length {
+            return Err(invalid("SRS manifest file type or length mismatch"));
+        }
+        let length = usize::try_from(length).map_err(|_| invalid("SRS manifest too large"))?;
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(length).map_err(io::Error::other)?;
+        bytes.resize(length, 0);
+        manifest.seek(SeekFrom::Start(0))?;
+        manifest.read_exact(&mut bytes)?;
+        if manifest.read(&mut [0; 1])? != 0 {
+            return Err(invalid("SRS manifest length changed during read"));
+        }
+        Self::open(file, &bytes, expected_manifest_digest)
+    }
+
     /// Open a regular companion file and authenticate its digest manifest.
     ///
     /// The caller supplies the expected BLAKE2b-256 manifest digest from a
@@ -69,7 +109,7 @@ impl AuthenticatedSrsReader {
         if length == 0 || !metadata.is_file() || metadata.len() != length {
             return Err(invalid("SRS file type or length mismatch"));
         }
-        let expected_bytes = length.div_ceil(CHUNK_BYTES as u64) * DIGEST_BYTES as u64;
+        let expected_bytes = manifest_digest_bytes(length);
         if manifest[HEADER_BYTES..].len() as u64 != expected_bytes {
             return Err(invalid("SRS manifest chunk count mismatch"));
         }
@@ -203,6 +243,68 @@ mod tests {
             assert_eq!(error.kind(), io::ErrorKind::InvalidData);
             assert_eq!(byte, [0x41]);
             assert_eq!(reader.stream_position().unwrap(), 0);
+        }
+    }
+
+    #[test]
+    fn staged_open_checks_pinned_geometry_and_manifest_bytes() {
+        let (file, bytes, manifest) = fixture();
+        let mut staged_manifest = tempfile::NamedTempFile::new().unwrap();
+        staged_manifest.write_all(&manifest).unwrap();
+        let file_len = bytes.len() as u64;
+        let pin = digest(&manifest);
+        let mut reader = AuthenticatedSrsReader::open_staged(
+            file.reopen().unwrap(),
+            staged_manifest.reopen().unwrap(),
+            file_len,
+            pin,
+        )
+        .unwrap();
+        reader.seek(SeekFrom::End(-1)).unwrap();
+        let mut last = [0];
+        reader.read_exact(&mut last).unwrap();
+        assert_eq!(last, [0x41]);
+        for (len, pin) in [(file_len + 1, pin), (file_len, [0; 32])] {
+            let error = AuthenticatedSrsReader::open_staged(
+                file.reopen().unwrap(),
+                staged_manifest.reopen().unwrap(),
+                len,
+                pin,
+            )
+            .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        }
+        staged_manifest.seek(SeekFrom::Start(HEADER_BYTES as u64)).unwrap();
+        staged_manifest.write_all(&[manifest[HEADER_BYTES] ^ 1]).unwrap();
+        let error = AuthenticatedSrsReader::open_staged(
+            file.reopen().unwrap(),
+            staged_manifest.reopen().unwrap(),
+            file_len,
+            pin,
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), "SRS manifest digest mismatch");
+    }
+
+    #[test]
+    fn staged_open_rejects_truncated_or_oversized_manifest_before_digesting() {
+        let (file, bytes, manifest) = fixture();
+        let mut staged_manifest = tempfile::NamedTempFile::new().unwrap();
+        staged_manifest.write_all(&manifest).unwrap();
+        let pin = digest(&manifest);
+        for size in [manifest.len() as u64 - 1, manifest.len() as u64 + 4096] {
+            staged_manifest.as_file().set_len(size).unwrap();
+            let error = AuthenticatedSrsReader::open_staged(
+                file.reopen().unwrap(),
+                staged_manifest.reopen().unwrap(),
+                bytes.len() as u64,
+                pin,
+            )
+            .unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "SRS manifest file type or length mismatch"
+            );
         }
     }
 
