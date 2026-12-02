@@ -5,7 +5,7 @@
 use std::{ffi::c_void, ptr::NonNull};
 
 unsafe extern "C" {
-    fn midnight_vk_open(log_n: u32, twiddles: *const c_void) -> *mut c_void;
+    fn midnight_vk_open(log_n: u32, twiddles: *const c_void, local_size: u32) -> *mut c_void;
     fn midnight_vk_forward(context: *mut c_void, values: *mut c_void, count: usize) -> bool;
     fn midnight_vk_close(context: *mut c_void);
 }
@@ -18,8 +18,17 @@ pub struct Context {
 impl Context {
     /// Initialize one shape. The two forward twiddle tables must have 2048 entries each.
     pub fn new(log_n: u32, twiddles: &[[u64; 4]; 4096]) -> Option<Self> {
+        Self::new_with_local_size(log_n, twiddles, 128)
+    }
+
+    /// Initialize a supported fixed-size compute workgroup.
+    pub fn new_with_local_size(
+        log_n: u32,
+        twiddles: &[[u64; 4]; 4096],
+        local_size: u32,
+    ) -> Option<Self> {
         // SAFETY: the native initializer copies exactly 4096 32-byte values.
-        let raw = unsafe { midnight_vk_open(log_n, twiddles.as_ptr().cast()) };
+        let raw = unsafe { midnight_vk_open(log_n, twiddles.as_ptr().cast(), local_size) };
         Some(Self {
             raw: NonNull::new(raw)?,
             log_n,
