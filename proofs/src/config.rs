@@ -22,6 +22,8 @@
 use std::{io, path::PathBuf};
 
 use crate::plonk::CosetStoragePolicy;
+#[cfg(feature = "bench-trace-phases")]
+pub use crate::plonk::FixedCosetNtt;
 pub use crate::plonk::{CancelToken, ProverContext, ProverPhase, ProverPhaseGuard, ProverProfiler};
 
 /// Default minimum `k` for extended-coset spilling.

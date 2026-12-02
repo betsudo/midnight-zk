@@ -291,8 +291,9 @@ impl<F: WithSmallOrderMulGroup<3>> EvaluationDomain<F> {
         &self,
         coefficients: &[F],
         residue: usize,
-        residue_k: u32,
+        ntt: &mut crate::config::FixedCosetNtt,
     ) -> Polynomial<F, ExtendedLagrangeCoeff> {
+        let residue_k = ntt.residue_k;
         assert_eq!(coefficients.len(), self.n as usize);
         assert!(self.k == residue_k || self.k == residue_k + 1);
         let residue_len = 1usize << residue_k;
@@ -325,7 +326,7 @@ impl<F: WithSmallOrderMulGroup<3>> EvaluationDomain<F> {
             self.omega.square()
         };
         #[cfg(all(target_os = "android", feature = "vulkan-fixed-ntt-experiment"))]
-        if super::vulkan_fixed::try_forward(&mut values, omega, residue_k) {
+        if super::vulkan_fixed::try_forward(&mut values, omega, ntt) {
             return Polynomial {
                 values,
                 _marker: PhantomData,
@@ -337,6 +338,7 @@ impl<F: WithSmallOrderMulGroup<3>> EvaluationDomain<F> {
         } else {
             Self::fft(&mut values, omega, residue_k);
         }
+        ntt.cpu_transforms += 1;
         Polynomial {
             values,
             _marker: PhantomData,

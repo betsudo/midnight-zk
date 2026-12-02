@@ -780,15 +780,23 @@ fn plonk_api() {
                 let storage = tempfile::tempdir().unwrap();
                 let batches = Arc::new(AtomicUsize::new(0));
                 let observed = Arc::clone(&batches);
+                let profiler = ProverProfiler::new(move |phase| {
+                    if let ProverPhase::Begin("quotient.permutation_key_cosets") = phase {
+                        observed.fetch_add(1, Ordering::Relaxed);
+                    }
+                });
+                #[cfg(all(unix, feature = "bench-trace-phases"))]
+                let coset_batches = Arc::new(std::sync::Mutex::new(Vec::new()));
+                #[cfg(all(unix, feature = "bench-trace-phases"))]
+                let profiler = profiler.with_fixed_coset_ntt_observer({
+                    let coset_batches = Arc::clone(&coset_batches);
+                    move |batch| coset_batches.lock().unwrap().push(batch)
+                });
                 let mut context = ProverContext::new(CosetStoragePolicy::Spill {
                     min_k,
                     dir: Some(storage.path().to_owned()),
                 })
-                .with_profiler(ProverProfiler::new(move |phase| {
-                    if let ProverPhase::Begin("quotient.permutation_key_cosets") = phase {
-                        observed.fetch_add(1, Ordering::Relaxed);
-                    }
-                }));
+                .with_profiler(profiler);
                 if by_set {
                     context = context.with_permutation_key_cosets_by_set();
                 }
@@ -816,6 +824,21 @@ fn plonk_api() {
                 .expect("decode deterministic single-circuit proof");
                 guard.verify(&params.verifier_params()).expect("verify deterministic proof");
                 assert!(storage.path().read_dir().unwrap().next().is_none());
+                #[cfg(all(unix, feature = "bench-trace-phases"))]
+                {
+                    let reports = coset_batches.lock().unwrap();
+                    let segmented = min_k <= K
+                        && matches!(
+                            std::env::var("MIDNIGHT_BENCH_SEGMENTED_FIXED_COSETS").as_deref(),
+                            Ok("1" | "heap-residues")
+                        );
+                    assert_eq!(reports.len(), usize::from(segmented));
+                    if let Some(report) = reports.first() {
+                        assert_eq!(report.residue_k, K);
+                        assert!(report.cpu_transforms > 0);
+                        assert_eq!(report.vulkan_128_transforms + report.vulkan_256_transforms, 0);
+                    }
+                }
                 Ok((bytes, batches.load(Ordering::Relaxed)))
             };
 
