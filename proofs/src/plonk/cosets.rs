@@ -207,7 +207,16 @@ where
             };
         if let Some(residue_storage) = residue_storage {
             if domain.extended_len() > (1 << domain.k()) {
-                return spill_segmented_cosets(dir, polys, domain, residue_storage)
+                let residue_k = domain.k();
+                #[cfg(all(target_os = "android", feature = "vulkan-fixed-ntt-experiment"))]
+                let residue_k = if residue_k == 23
+                    && std::env::var("MIDNIGHT_BENCH_VULKAN_FOLD_K23").as_deref() == Ok("1")
+                {
+                    22
+                } else {
+                    residue_k
+                };
+                return spill_segmented_cosets(dir, polys, domain, residue_storage, residue_k)
                     .map(Cosets::from_spill);
             }
         }
