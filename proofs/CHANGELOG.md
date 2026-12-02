@@ -10,6 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 * Add CPU benchmark phase profiling and opt-in streamed key and bounded scratch paths for the Ledger 9 mobile fixture.
 ### Added
 * Add bounded authenticated reads for staged native SRS companions. The caller supplies the companion length and manifest digest from trusted artifact metadata.
+* Add opt-in Android Vulkan fixed-coset NTTs for Ledger 9 benchmarks. CPU remains the default. The native backend supports 128- and 256-thread workgroups, bounded scratch, and CPU fallback.
+* Report completed fixed-coset transforms and Vulkan fallback reasons through a request-local benchmark observer.
 * Add opt-in `native-memory` proving with explicit per-request mapped SRS/key and coset storage policies, and request-local cancellation. Default proving remains heap-backed and serialized key/SRS formats remain compatible with 0.8.2.
 * Add published-source SRS format coverage and native storage policy tests.
 

@@ -75,7 +75,8 @@ pub fn best_fft<Scalar: Field, G: FftGroup<Scalar>>(a: &mut [G], omega: Scalar, 
     }
 }
 
-/// Run the same radix-2 FFT with two small power tables for the twiddle factors.
+/// Run the same radix-2 FFT with two small power tables for the twiddle
+/// factors.
 ///
 /// The split exponent representation keeps the support tables proportional to
 /// the square root of the domain. Each lookup combines its high and low powers.
@@ -185,9 +186,10 @@ fn recursive_butterflies_with_lookup<Scalar: Field, G: FftGroup<Scalar>>(
 
 #[cfg(all(test, feature = "bench-factored-twiddles"))]
 mod tests {
+    use ff::PrimeField;
+
     use super::*;
     use crate::Fq;
-    use ff::PrimeField;
 
     #[test]
     fn factored_twiddles_match_full_table() {

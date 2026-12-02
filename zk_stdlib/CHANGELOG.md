@@ -8,6 +8,8 @@ We use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+* Clarify the explicit coset-cache policy documentation.
+
 * Expose key setup with deferred coset construction for portable benchmark artifacts.
 ### Added
 * Add opt-in `prove_with_context` and `MidnightPK::read_with_policy` entry points for request-local cancellation and native storage. The original `prove` and `read` entry points retain their released heap behavior; serialized keys and proofs are unchanged.

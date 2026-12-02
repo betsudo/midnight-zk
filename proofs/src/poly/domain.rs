@@ -263,7 +263,8 @@ impl<F: WithSmallOrderMulGroup<3>> EvaluationDomain<F> {
         }
     }
 
-    /// Transform a base coefficient polynomial followed by zero padding in place.
+    /// Transform a base coefficient polynomial followed by zero padding in
+    /// place.
     pub(crate) fn transform_padded_coefficients(&self, values: &mut [F]) {
         assert_eq!(values.len(), self.extended_len());
         self.distribute_powers_zeta(&mut values[..self.n as usize], true);
@@ -332,7 +333,8 @@ impl<F: WithSmallOrderMulGroup<3>> EvaluationDomain<F> {
                 _marker: PhantomData,
             };
         }
-        if residue_k >= 20 && std::env::var("MIDNIGHT_BENCH_FACTORED_TWIDDLES").as_deref() == Ok("1")
+        if residue_k >= 20
+            && std::env::var("MIDNIGHT_BENCH_FACTORED_TWIDDLES").as_deref() == Ok("1")
         {
             midnight_curves::fft::fft_with_factored_twiddles(&mut values, omega, residue_k);
         } else {

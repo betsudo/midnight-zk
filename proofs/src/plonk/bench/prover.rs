@@ -8,7 +8,6 @@ use rand_core::{CryptoRng, RngCore};
 
 use crate::{
     plonk::{
-        CosetStoragePolicy, Error, ProvingKey,
         circuit::Circuit,
         cosets::TraceColumn,
         lookup, permutation,
@@ -17,7 +16,7 @@ use crate::{
             write_evals_to_transcript,
         },
         traces::ProverTrace,
-        trash, vanishing,
+        trash, vanishing, CosetStoragePolicy, Error, ProvingKey,
     },
     poly::{commitment::PolynomialCommitmentScheme, polynomial_views},
     transcript::{Hashable, Sampleable, Transcript},

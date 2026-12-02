@@ -2,10 +2,10 @@ use ff::{FromUniformBytes, PrimeField, WithSmallOrderMulGroup};
 
 use super::{super::Error, Argument};
 use crate::{
-    plonk::{CosetStoragePolicy, ProveWithPolicyError, cosets::TraceColumn, evaluation::evaluate},
+    plonk::{cosets::TraceColumn, evaluation::evaluate, CosetStoragePolicy, ProveWithPolicyError},
     poly::{
-        Coeff, EvaluationDomain, LagrangeCoeff, PolynomialView, ProverQuery,
-        commitment::PolynomialCommitmentScheme,
+        commitment::PolynomialCommitmentScheme, Coeff, EvaluationDomain, LagrangeCoeff,
+        PolynomialView, ProverQuery,
     },
     transcript::{Hashable, Transcript},
     utils::arithmetic::eval_polynomial,
