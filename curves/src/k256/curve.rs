@@ -13,14 +13,13 @@
 
 //! Secp256k1 curve types using k256.
 
-use ff::Field as FfField;
+use ff::{Field as FfField, PrimeField};
 use group::{Curve, Group, GroupEncoding};
 use k256::{
     elliptic_curve::{
-        ff::PrimeField as K256PrimeField,
         group::GroupEncoding as K256GroupEncoding,
         point::AffineCoordinates,
-        sec1::{FromEncodedPoint, ToEncodedPoint},
+        sec1::{FromSec1Point, ToSec1Point},
         BatchNormalize, Group as K256Group,
     },
     AffinePoint, ProjectivePoint,
@@ -72,8 +71,7 @@ impl K256 {
             0x64, 0x5a, 0x12, 0x2e, 0x22, 0xea, 0x20, 0x81, 0x66, 0x78, 0xdf, 0x02, 0x96, 0x7c,
             0x1b, 0x23, 0xbd, 0x72,
         ];
-        <Fq as K256PrimeField>::from_repr(k256::FieldBytes::from(ZETA_BYTES))
-            .expect("Valid ZETA bytes")
+        Fq::from_repr(ZETA_BYTES.into()).expect("Valid ZETA bytes")
     }
 }
 
@@ -96,7 +94,7 @@ impl K256Affine {
     /// Returns the y coordinate.
     pub fn y(&self) -> Fp {
         // Use uncompressed encoding to get y coordinate.
-        let encoded = self.0.to_encoded_point(false);
+        let encoded = self.0.to_sec1_point(false);
         let y_bytes = encoded.y().expect("Uncompressed point has y coordinate");
         Fp::from_bytes(y_bytes).expect("Valid coordinate")
     }
@@ -104,15 +102,15 @@ impl K256Affine {
     /// Creates an affine point from x and y coordinates.
     pub fn from_xy(x: Fp, y: Fp) -> Option<Self> {
         // Use uncompressed SEC1 encoding to avoid sqrt during decompression.
-        // EncodedPoint::from_affine_coordinates takes big-endian x and y bytes.
-        let encoded = k256::EncodedPoint::from_affine_coordinates(
+        // Sec1Point::from_affine_coordinates takes big-endian x and y bytes.
+        let encoded = k256::Sec1Point::from_affine_coordinates(
             &x.to_bytes(),
             &y.to_bytes(),
             false, // Don't compress - we have both coordinates.
         );
 
-        // from_encoded_point validates the point is on the curve.
-        AffinePoint::from_encoded_point(&encoded).into_option().map(Self)
+        // from_sec1_point validates the point is on the curve.
+        AffinePoint::from_sec1_point(&encoded).into_option().map(Self)
     }
 }
 
@@ -421,40 +419,40 @@ impl Neg for &K256 {
 impl Mul<Fq> for K256 {
     type Output = Self;
     fn mul(self, rhs: Fq) -> Self {
-        Self(self.0 * rhs)
+        Self(self.0 * rhs.0)
     }
 }
 
 impl Mul<&Fq> for K256 {
     type Output = Self;
     fn mul(self, rhs: &Fq) -> Self {
-        Self(self.0 * rhs)
+        Self(self.0 * rhs.0)
     }
 }
 
 impl Mul<K256> for Fq {
     type Output = K256;
     fn mul(self, rhs: K256) -> K256 {
-        K256(rhs.0 * self)
+        K256(rhs.0 * self.0)
     }
 }
 
 impl Mul<&K256> for Fq {
     type Output = K256;
     fn mul(self, rhs: &K256) -> K256 {
-        K256(rhs.0 * self)
+        K256(rhs.0 * self.0)
     }
 }
 
 impl MulAssign<Fq> for K256 {
     fn mul_assign(&mut self, rhs: Fq) {
-        self.0 *= rhs;
+        self.0 *= rhs.0;
     }
 }
 
 impl MulAssign<&Fq> for K256 {
     fn mul_assign(&mut self, rhs: &Fq) {
-        self.0 *= rhs;
+        self.0 *= rhs.0;
     }
 }
 

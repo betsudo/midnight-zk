@@ -11,7 +11,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Safe wrapper around k256::FieldElement.
+//! Safe wrapper around the RustCrypto secp256k1 base field.
 //!
 //! k256's FieldElement uses lazy reduction, meaning field elements may not be
 //! in canonical form after arithmetic operations. This wrapper normalizes
@@ -26,7 +26,17 @@ use core::{
 };
 
 use ff::{Field, PrimeField};
+use generic_array::{typenum::U32, GenericArray};
+use k256::{
+    elliptic_curve::{
+        ff::{Field as BackendField, PrimeField as BackendPrimeField},
+        hazmat::FieldArithmetic,
+    },
+    Secp256k1,
+};
 use subtle::{Choice, ConditionallySelectable, ConstantTimeEq, CtOption};
+
+type BackendFieldElement = <Secp256k1 as FieldArithmetic>::FieldElement;
 
 /// secp256k1 base field element with safe comparison semantics.
 ///
@@ -34,24 +44,29 @@ use subtle::{Choice, ConditionallySelectable, ConstantTimeEq, CtOption};
 /// operations to ensure correct results regardless of internal representation.
 #[derive(Clone, Copy, Debug, Default)]
 #[repr(transparent)]
-pub struct Fp(pub(crate) k256::FieldElement);
+pub struct Fp(pub(crate) BackendFieldElement);
 
 impl Fp {
     /// The zero element.
-    pub const ZERO: Self = Self(k256::FieldElement::ZERO);
+    pub const ZERO: Self = Self(BackendFieldElement::ZERO);
 
     /// The multiplicative identity.
-    pub const ONE: Self = Self(k256::FieldElement::ONE);
+    pub const ONE: Self = Self(BackendFieldElement::ONE);
 
-    /// Returns the inner k256::FieldElement.
+    /// Wraps a backend element and normalizes it before use.
+    pub fn from_inner(value: BackendFieldElement) -> Self {
+        Self(value.normalize())
+    }
+
+    /// Returns the inner BackendFieldElement.
     #[inline]
-    pub fn inner(&self) -> &k256::FieldElement {
+    pub fn inner(&self) -> &BackendFieldElement {
         &self.0
     }
 
-    /// Consumes the wrapper and returns the inner k256::FieldElement.
+    /// Consumes the wrapper and returns the inner BackendFieldElement.
     #[inline]
-    pub fn into_inner(self) -> k256::FieldElement {
+    pub fn into_inner(self) -> BackendFieldElement {
         self.0
     }
 
@@ -118,7 +133,7 @@ impl ConstantTimeEq for Fp {
 impl ConditionallySelectable for Fp {
     #[inline]
     fn conditional_select(a: &Self, b: &Self, choice: Choice) -> Self {
-        Self(k256::FieldElement::conditional_select(&a.0, &b.0, choice))
+        Self(BackendFieldElement::conditional_select(&a.0, &b.0, choice))
     }
 }
 
@@ -268,8 +283,14 @@ impl Field for Fp {
     const ZERO: Self = Self::ZERO;
     const ONE: Self = Self::ONE;
 
-    fn random(rng: impl rand_core::RngCore) -> Self {
-        Self(k256::FieldElement::random(rng))
+    fn random(mut rng: impl rand_core::RngCore) -> Self {
+        let mut bytes = <Self as PrimeField>::Repr::default();
+        loop {
+            rng.fill_bytes(&mut bytes);
+            if let Some(value) = Self::from_repr_vartime(bytes) {
+                return value;
+            }
+        }
     }
 
     fn square(&self) -> Self {
@@ -289,7 +310,7 @@ impl Field for Fp {
     }
 
     fn sqrt_ratio(num: &Self, div: &Self) -> (Choice, Self) {
-        let (choice, result) = k256::FieldElement::sqrt_ratio(&num.0, &div.0);
+        let (choice, result) = BackendField::sqrt_ratio(&num.0, &div.0);
         (choice, Self(result))
     }
 }
@@ -299,26 +320,28 @@ impl Field for Fp {
 // ============================================================================
 
 impl PrimeField for Fp {
-    type Repr = k256::FieldBytes;
+    type Repr = GenericArray<u8, U32>;
 
-    const MODULUS: &'static str = <k256::FieldElement as PrimeField>::MODULUS;
-    const NUM_BITS: u32 = <k256::FieldElement as PrimeField>::NUM_BITS;
-    const CAPACITY: u32 = <k256::FieldElement as PrimeField>::CAPACITY;
-    const TWO_INV: Self = Self(<k256::FieldElement as PrimeField>::TWO_INV);
+    const MODULUS: &'static str = <BackendFieldElement as BackendPrimeField>::MODULUS;
+    const NUM_BITS: u32 = <BackendFieldElement as BackendPrimeField>::NUM_BITS;
+    const CAPACITY: u32 = <BackendFieldElement as BackendPrimeField>::CAPACITY;
+    const TWO_INV: Self = Self(<BackendFieldElement as BackendPrimeField>::TWO_INV);
     const MULTIPLICATIVE_GENERATOR: Self =
-        Self(<k256::FieldElement as PrimeField>::MULTIPLICATIVE_GENERATOR);
-    const S: u32 = <k256::FieldElement as PrimeField>::S;
-    const ROOT_OF_UNITY: Self = Self(<k256::FieldElement as PrimeField>::ROOT_OF_UNITY);
-    const ROOT_OF_UNITY_INV: Self = Self(<k256::FieldElement as PrimeField>::ROOT_OF_UNITY_INV);
-    const DELTA: Self = Self(<k256::FieldElement as PrimeField>::DELTA);
+        Self(<BackendFieldElement as BackendPrimeField>::MULTIPLICATIVE_GENERATOR);
+    const S: u32 = <BackendFieldElement as BackendPrimeField>::S;
+    const ROOT_OF_UNITY: Self = Self(<BackendFieldElement as BackendPrimeField>::ROOT_OF_UNITY);
+    const ROOT_OF_UNITY_INV: Self =
+        Self(<BackendFieldElement as BackendPrimeField>::ROOT_OF_UNITY_INV);
+    const DELTA: Self = Self(<BackendFieldElement as BackendPrimeField>::DELTA);
 
     fn from_repr(repr: Self::Repr) -> CtOption<Self> {
-        k256::FieldElement::from_repr(repr).map(Self)
+        let bytes: [u8; 32] = repr.into();
+        Self::from_bytes(&bytes.into())
     }
 
     fn to_repr(&self) -> Self::Repr {
-        // to_repr normalizes internally, so this is safe.
-        self.0.to_repr()
+        let bytes: [u8; 32] = self.to_bytes().into();
+        bytes.into()
     }
 
     fn is_odd(&self) -> Choice {
@@ -331,24 +354,10 @@ impl PrimeField for Fp {
 // Conversions
 // ============================================================================
 
-impl From<k256::FieldElement> for Fp {
-    #[inline]
-    fn from(fe: k256::FieldElement) -> Self {
-        Self(fe)
-    }
-}
-
-impl From<Fp> for k256::FieldElement {
-    #[inline]
-    fn from(fp: Fp) -> Self {
-        fp.0
-    }
-}
-
 impl From<u64> for Fp {
     #[inline]
     fn from(val: u64) -> Self {
-        Self(k256::FieldElement::from(val))
+        Self(BackendFieldElement::from(val))
     }
 }
 
@@ -356,7 +365,7 @@ impl Fp {
     /// Create a field element from a u64 value.
     #[inline]
     pub const fn from_u64(val: u64) -> Self {
-        Self(k256::FieldElement::from_u64(val))
+        Self(BackendFieldElement::from_u64(val))
     }
 }
 
@@ -364,7 +373,7 @@ impl Fp {
     /// Create a field element from bytes (big-endian).
     #[inline]
     pub fn from_bytes(bytes: &k256::FieldBytes) -> CtOption<Self> {
-        k256::FieldElement::from_bytes(bytes).map(Self)
+        BackendFieldElement::from_bytes(bytes).map(Self)
     }
 
     /// Serialize to bytes (big-endian). Normalizes internally.
@@ -380,14 +389,14 @@ mod tests {
 
     // Tests that compare the inner (unsafe) type with the safe wrapper.
 
-    /// k256::FieldElement.is_zero() panics on unnormalized input.
+    /// The backend is_zero() panics on unnormalized input.
     /// In release builds, it would return incorrect results instead of
     /// panicking.
     #[test]
     #[should_panic]
     #[cfg(debug_assertions)]
     fn test_raw_k256_is_zero_panics_without_normalize() {
-        let raw_a = k256::FieldElement::from(12345u64);
+        let raw_a = BackendFieldElement::from(12345u64);
         let raw_zero = raw_a - raw_a;
         // This panics in debug builds because raw_zero is not normalized.
         let _ = raw_zero.is_zero();
@@ -402,15 +411,15 @@ mod tests {
         assert_eq!(zero, Fp::ZERO);
     }
 
-    /// k256::FieldElement.is_odd() panics on unnormalized input.
+    /// The backend is_odd() panics on unnormalized input.
     /// In release builds, it would return incorrect results instead of
     /// panicking.
     #[test]
     #[should_panic]
     #[cfg(debug_assertions)]
     fn test_raw_k256_is_odd_panics_without_normalize() {
-        let raw_a = k256::FieldElement::from(100u64);
-        let raw_b = k256::FieldElement::from(97u64);
+        let raw_a = BackendFieldElement::from(100u64);
+        let raw_b = BackendFieldElement::from(97u64);
         // Subtraction produces unnormalized results. 100 - 97 = 3 (odd).
         let diff = raw_a - raw_b;
         // This panics in debug builds because diff is not normalized.

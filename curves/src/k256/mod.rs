@@ -19,9 +19,9 @@
 
 mod base_field;
 mod curve;
+mod scalar;
 
 pub use base_field::Fp;
 pub use curve::{K256Affine, K256};
 
-/// secp256k1 scalar field - direct alias to k256::Scalar.
-pub type Fq = k256::Scalar;
+pub use scalar::Fq;
