@@ -11,7 +11,7 @@ use super::{ConstraintSystem, Expression, ProverContext};
 use crate::{
     plonk::{
         cosets::{build_domain_cosets, CosetStoragePolicy},
-        lookup, permutation, trash, Any,
+        lookup, permutation, trash, Any, Column,
     },
     poly::{
         Coeff, EvaluationDomain, ExtendedLagrangeCoeff, Polynomial, PolynomialRepresentation,
@@ -25,6 +25,7 @@ pub(super) enum PermutationKeyCosets<'a, F> {
     Deferred {
         coefficients: &'a [PolynomialView<'a, F, Coeff>],
         storage: &'a CosetStoragePolicy,
+        by_set: bool,
     },
 }
 
@@ -492,15 +493,17 @@ impl<F: WithSmallOrderMulGroup<3>> Evaluator<F> {
                 let built_permutation_key;
                 let deferred_views;
                 let permutation_pk_cosets = match &permutation_key {
-                    PermutationKeyCosets::Ready(views) => *views,
+                    PermutationKeyCosets::Ready(views) => Some(*views),
+                    PermutationKeyCosets::Deferred { by_set: true, .. } => None,
                     PermutationKeyCosets::Deferred {
                         coefficients,
                         storage,
+                        by_set: false,
                     } => {
                         let _phase = context.span("quotient.permutation_key_cosets");
                         built_permutation_key = build_domain_cosets(coefficients, domain, storage)?;
                         deferred_views = built_permutation_key.views();
-                        deferred_views.as_slice()
+                        Some(deferred_views.as_slice())
                     }
                 };
                 let blinding_factors = cs.blinding_factors();
@@ -520,76 +523,129 @@ impl<F: WithSmallOrderMulGroup<3>> Evaluator<F> {
                     permutation_product_cosets.first().unwrap();
                 let last_set_permutation_product_coset = permutation_product_cosets.last().unwrap();
 
-                // Permutation constraints
-                let _phase = context.span("quotient.permutation_constraints");
-                numerator.accumulate(tiled, |values, start| {
-                    let mut beta_term = omega.pow_vartime([start as u64, 0, 0, 0]);
-                    for (i, value) in values.iter_mut().enumerate() {
-                        let idx = start + i;
-                        let r_next = get_rotation_idx(idx, 1, rot_scale, isize);
-                        let r_last = get_rotation_idx(idx, last_rotation.0, rot_scale, isize);
+                let add_boundaries = |value: &mut F, idx| {
+                    let r_last = get_rotation_idx(idx, last_rotation.0, rot_scale, isize);
 
-                        // Enforce only for the first set.
-                        // l_0(X) * (1 - z_0(X)) = 0
-                        *value = *value * y
-                            + ((one - first_set_permutation_product_coset[idx]) * l0[idx]);
-                        // Enforce only for the last set.
-                        // l_last(X) * (z_l(X)^2 - z_l(X)) = 0
-                        *value = *value * y
-                            + ((last_set_permutation_product_coset[idx]
-                                * last_set_permutation_product_coset[idx]
-                                - last_set_permutation_product_coset[idx])
-                                * l_last[idx]);
-                        // Except for the first set, enforce.
-                        // l_0(X) * (z_i(X) - z_{i-1}(\omega^(last) X)) = 0
-                        for set_idx in 0..sets.len() {
-                            if set_idx != 0 {
-                                *value = *value * y
-                                    + ((permutation_product_cosets[set_idx][idx]
-                                        - permutation_product_cosets[set_idx - 1][r_last])
-                                        * l0[idx]);
-                            }
-                        }
-                        // And for all the sets we enforce:
-                        // (1 - (l_last(X) + l_blind(X))) * (
-                        //   z_i(\omega X) \prod_j (p(X) + \beta s_j(X) + \gamma)
-                        // - z_i(X) \prod_j (p(X) + \delta^j \beta X + \gamma)
-                        // )
-                        let mut current_delta = delta_start * beta_term;
-                        for ((permutation_product_coset, columns), cosets) in
-                            permutation_product_cosets
+                    // First and last constraints, followed by links between
+                    // sets.
+                    *value =
+                        *value * y + ((one - first_set_permutation_product_coset[idx]) * l0[idx]);
+                    *value = *value * y
+                        + ((last_set_permutation_product_coset[idx]
+                            * last_set_permutation_product_coset[idx]
+                            - last_set_permutation_product_coset[idx])
+                            * l_last[idx]);
+                    for pair in permutation_product_cosets.windows(2) {
+                        *value = *value * y + ((pair[1][idx] - pair[0][r_last]) * l0[idx]);
+                    }
+                };
+                let column_view = |column: Column<Any>| match column.column_type() {
+                    Any::Advice(_) => &advice[column.index()],
+                    Any::Fixed => &fixed[column.index()],
+                    Any::Instance => &instance[column.index()],
+                };
+                let add_set = |value: &mut F,
+                               idx,
+                               r_next,
+                               product: &PolynomialView<'_, F, B>,
+                               columns: &[Column<Any>],
+                               cosets: &[PolynomialView<'_, F, B>],
+                               current_delta: &mut F| {
+                    let mut left = product[r_next];
+                    for (values, permutation) in
+                        columns.iter().copied().map(column_view).zip(cosets)
+                    {
+                        left *= values[idx] + beta * permutation[idx] + gamma;
+                    }
+
+                    let mut right = product[idx];
+                    for values in columns.iter().copied().map(column_view) {
+                        right *= values[idx] + *current_delta + gamma;
+                        *current_delta *= &F::DELTA;
+                    }
+
+                    *value = *value * y + ((left - right) * l_active_row[idx]);
+                };
+
+                if let Some(permutation_pk_cosets) = permutation_pk_cosets {
+                    let _phase = context.span("quotient.permutation_constraints");
+                    numerator.accumulate(tiled, |values, start| {
+                        let mut beta_term = omega.pow_vartime([start as u64, 0, 0, 0]);
+                        for (i, value) in values.iter_mut().enumerate() {
+                            let idx = start + i;
+                            let r_next = get_rotation_idx(idx, 1, rot_scale, isize);
+                            add_boundaries(value, idx);
+                            let mut current_delta = delta_start * beta_term;
+                            for ((product, columns), cosets) in permutation_product_cosets
                                 .iter()
                                 .zip(p.columns.chunks(chunk_len))
                                 .zip(permutation_pk_cosets.chunks(chunk_len))
-                        {
-                            let mut left = permutation_product_coset[r_next];
-                            for (values, permutation) in columns
-                                .iter()
-                                .map(|&column| match column.column_type() {
-                                    Any::Advice(_) => &advice[column.index()],
-                                    Any::Fixed => &fixed[column.index()],
-                                    Any::Instance => &instance[column.index()],
-                                })
-                                .zip(cosets.iter())
                             {
-                                left *= values[idx] + beta * permutation[idx] + gamma;
+                                add_set(
+                                    value,
+                                    idx,
+                                    r_next,
+                                    product,
+                                    columns,
+                                    cosets,
+                                    &mut current_delta,
+                                );
                             }
-
-                            let mut right = permutation_product_coset[idx];
-                            for values in columns.iter().map(|&column| match column.column_type() {
-                                Any::Advice(_) => &advice[column.index()],
-                                Any::Fixed => &fixed[column.index()],
-                                Any::Instance => &instance[column.index()],
-                            }) {
-                                right *= values[idx] + current_delta + gamma;
-                                current_delta *= &F::DELTA;
-                            }
-
-                            *value = *value * y + ((left - right) * l_active_row[idx]);
+                            beta_term *= &omega;
                         }
-                        beta_term *= &omega;
+                    })?;
+                } else if let PermutationKeyCosets::Deferred {
+                    coefficients,
+                    storage,
+                    by_set: true,
+                } = &permutation_key
+                {
+                    {
+                        let _phase = context.span("quotient.permutation_constraints");
+                        numerator.accumulate(tiled, |values, start| {
+                            for (i, value) in values.iter_mut().enumerate() {
+                                add_boundaries(value, start + i);
+                            }
+                        })?;
                     }
-                })?;
+
+                    // Each pass appends one term to the same Horner fold.
+                    // DELTA advances by one exponent per preceding column.
+                    let mut set_delta = delta_start;
+                    for ((product, columns), coefficients) in permutation_product_cosets
+                        .iter()
+                        .zip(p.columns.chunks(chunk_len))
+                        .zip(coefficients.chunks(chunk_len))
+                    {
+                        let cosets = {
+                            let _phase = context.span("quotient.permutation_key_cosets");
+                            build_domain_cosets(coefficients, domain, storage)?
+                        };
+                        let views = cosets.views();
+                        let _phase = context.span("quotient.permutation_constraints");
+                        numerator.accumulate(tiled, |values, start| {
+                            let mut beta_term = omega.pow_vartime([start as u64, 0, 0, 0]);
+                            for (i, value) in values.iter_mut().enumerate() {
+                                let idx = start + i;
+                                let r_next = get_rotation_idx(idx, 1, rot_scale, isize);
+                                let mut current_delta = set_delta * beta_term;
+                                add_set(
+                                    value,
+                                    idx,
+                                    r_next,
+                                    product,
+                                    columns,
+                                    &views,
+                                    &mut current_delta,
+                                );
+                                beta_term *= &omega;
+                            }
+                        })?;
+                        for _ in columns {
+                            set_delta *= &F::DELTA;
+                        }
+                    }
+                }
             }
 
             // Lookups

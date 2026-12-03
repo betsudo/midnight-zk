@@ -13,6 +13,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 * Add published-source SRS format coverage and native storage policy tests.
 
 ### Changed
+* Reuse owned KZG opening buffers and optionally spill permutation-key cosets one set at a time.
+* Derive the KZG witness quotient in its owned buffer and skip the evaluation used only to adjust the discarded remainder.
+* Move KZG opening polynomials when sorting their point sets by cardinality.
+* Accumulate weighted KZG opening quotients directly from their input coefficients, avoiding full-domain temporary polynomials during synthetic division.
+* Fold owned KZG opening polynomials in place after writing their evaluations, avoiding full-domain clones in the final combination.
 * Keep workspace-internal dependencies usable by downstream Git consumers while preserving local path development.
 * Share polynomial encoding across owned and mapped storage, stream derived cosets under the native policy, and bound the native Pippenger fallback to avoid proof-size-dependent scratch growth.
 

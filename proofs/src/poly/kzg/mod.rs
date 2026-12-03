@@ -43,8 +43,8 @@ use crate::{
     transcript::{Hashable, Sampleable, Transcript},
     utils::{
         arithmetic::{
-            eval_polynomial, evals_inner_product, inner_product, kate_division,
-            lagrange_interpolate, msm_inner_product, powers, CurveAffine, CurveExt, MSM,
+            eval_polynomial, evals_inner_product, inner_product, lagrange_interpolate,
+            msm_inner_product, powers, CurveAffine, CurveExt, MSM,
         },
         helpers::ProcessedSerdeObject,
     },
@@ -144,54 +144,25 @@ where
         //
         // The (len, i) key provides a deterministic total order even when two sets
         // share the same cardinality.
-        #[cfg(feature = "bench-trace-phases")]
-        let bounded_opening = std::env::var("MIDNIGHT_BENCH_BOUNDED_OPENING").as_deref() == Ok("1");
-        #[cfg(not(feature = "bench-trace-phases"))]
-        let bounded_opening = false;
-        let (q_polys, point_sets) = if bounded_opening {
-            let mut ordered: Vec<_> = point_sets.into_iter().zip(q_polys).enumerate().collect();
-            ordered.sort_by_key(|(index, (points, _))| (points.len(), *index));
-            ordered.into_iter().map(|(_, (points, poly))| (poly, points)).unzip()
-        } else {
-            let mut order: Vec<usize> = (0..point_sets.len()).collect();
-            order.sort_by_key(|&i| (point_sets[i].len(), i));
-            let q_polys: Vec<_> = order.iter().map(|&i| q_polys[i].clone()).collect();
-            let point_sets: Vec<_> = order.iter().map(|&i| point_sets[i].clone()).collect();
-            (q_polys, point_sets)
-        };
+        if point_sets.is_empty() {
+            #[cfg(feature = "bench-trace-phases")]
+            let allow_empty = std::env::var("MIDNIGHT_BENCH_BOUNDED_OPENING").as_deref() == Ok("1");
+            #[cfg(not(feature = "bench-trace-phases"))]
+            let allow_empty = false;
+            assert!(allow_empty, "opening needs at least one query");
+        }
+        let mut ordered: Vec<_> = point_sets.into_iter().zip(q_polys).enumerate().collect();
+        ordered.sort_by_key(|(index, (points, _))| (points.len(), *index));
+        let (q_polys, point_sets): (Vec<_>, Vec<_>) =
+            ordered.into_iter().map(|(_, (points, poly))| (poly, points)).unzip();
 
-        let f_poly = if bounded_opening {
-            let mut values = vec![E::Fr::ZERO; 1 << params.max_k() as usize];
-            for ((points, q_poly), weight) in point_sets.iter().zip(&q_polys).zip(powers(x2)) {
-                let mut quotient = q_poly.values.clone();
-                for point in points {
-                    divide_opening_polynomial(&mut quotient, *point);
-                }
-                for (coefficient, quotient) in values.iter_mut().zip(quotient) {
-                    *coefficient += quotient * weight;
-                }
-            }
-            Polynomial {
-                values,
-                _marker: PhantomData,
-            }
-        } else {
-            let f_polys = point_sets
-                .iter()
-                .zip(q_polys.clone())
-                .map(|(points, q_poly)| {
-                    let mut poly = points.iter().fold(q_poly.clone().values, |poly, point| {
-                        kate_division(&poly, *point)
-                    });
-                    poly.resize(1 << params.max_k() as usize, E::Fr::ZERO);
-                    Polynomial {
-                        values: poly,
-                        _marker: PhantomData,
-                    }
-                })
-                .collect::<Vec<_>>();
-            inner_product(&f_polys, powers(x2))
+        let mut f_poly = Polynomial {
+            values: vec![E::Fr::ZERO; 1 << params.max_k() as usize],
+            _marker: PhantomData,
         };
+        for ((points, q_poly), weight) in point_sets.iter().zip(&q_polys).zip(powers(x2)) {
+            accumulate_opening_quotient(&mut f_poly.values, &q_poly.values, points, weight);
+        }
 
         let f_com = Self::commit(params, &f_poly);
         transcript.write(&f_com).map_err(|_| Error::OpeningError)?;
@@ -208,31 +179,27 @@ where
 
         let x4: E::Fr = transcript.squeeze_challenge();
 
-        let final_poly = {
-            let mut polys = q_polys;
-            polys.push(f_poly);
+        let mut final_poly = {
             #[cfg(feature = "truncated-challenges")]
             let powers = truncated_powers(x4);
 
             #[cfg(not(feature = "truncated-challenges"))]
             let powers = powers(x4);
 
-            inner_product(&polys, powers)
+            // The transcript already has the evaluations, so each polynomial
+            // can be consumed and released as it is folded into the result.
+            q_polys
+                .into_iter()
+                .chain([f_poly])
+                .zip(powers)
+                .map(|(poly, weight)| poly * weight)
+                .reduce(|sum, poly| sum + poly)
+                .expect("the final opening combination includes the quotient")
         };
-        let v = eval_polynomial(&final_poly, x3);
-
-        let pi = if bounded_opening {
-            let mut pi_poly = final_poly;
-            pi_poly.values[0] -= v;
-            divide_opening_polynomial(&mut pi_poly.values, x3);
-            Self::commit(params, &pi_poly)
-        } else {
-            let pi_poly = Polynomial {
-                values: kate_division(&(&final_poly - v).values, x3),
-                _marker: PhantomData,
-            };
-            Self::commit(params, &pi_poly)
-        };
+        // Subtracting the evaluation changes only the discarded remainder of
+        // division by (X - x3). Reuse the owned polynomial for the witness.
+        divide_opening_polynomial(&mut final_poly.values, x3);
+        let pi = Self::commit(params, &final_poly);
 
         transcript.write(&pi).map_err(|_| Error::OpeningError)
     }
@@ -404,10 +371,15 @@ mod tests {
     use std::hash::Hash;
 
     use blake2b_simd::State as Blake2bState;
-    use ff::WithSmallOrderMulGroup;
-    use midnight_curves::{pairing::MultiMillerLoop, serde::SerdeObject, CurveAffine, CurveExt};
-    use rand_core::OsRng;
+    use ff::{Field, WithSmallOrderMulGroup};
+    use midnight_curves::{
+        pairing::MultiMillerLoop, serde::SerdeObject, CurveAffine, CurveExt, Fq,
+    };
+    use rand_chacha::ChaCha20Rng;
+    use rand_core::SeedableRng;
+    use sha2::{Digest, Sha256};
 
+    use super::{accumulate_opening_quotient, divide_opening_polynomial};
     use crate::{
         poly::{
             commitment::{Guard, PolynomialCommitmentScheme},
@@ -419,8 +391,47 @@ mod tests {
             CommitmentLabel, EvaluationDomain,
         },
         transcript::{CircuitTranscript, Hashable, Sampleable, Transcript},
-        utils::arithmetic::eval_polynomial,
+        utils::arithmetic::{eval_polynomial, kate_division},
     };
+
+    #[test]
+    fn test_accumulate_opening_quotient() {
+        let roots = [Fq::ZERO, Fq::from(3), Fq::from(3), -Fq::ONE];
+        for len in [1, 4, 17] {
+            let polynomial: Vec<_> = (0..len as u64).map(|i| Fq::from(i * i + 2)).collect();
+            for count in 0..=len.min(roots.len()) {
+                let points = &roots[..count];
+                let divided = points.iter().fold(polynomial.clone(), |coefficients, &root| {
+                    kate_division(&coefficients, root)
+                });
+                for output_len in [0, 2, 20] {
+                    let mut actual = vec![Fq::from(3); output_len];
+                    let mut expected = actual.clone();
+                    let weight = Fq::from(11);
+                    for (coefficient, quotient) in expected.iter_mut().zip(&divided) {
+                        *coefficient += *quotient * weight;
+                    }
+                    accumulate_opening_quotient(&mut actual, &polynomial, points, weight);
+                    assert_eq!(actual, expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_witness_quotient_is_independent_of_remainder() {
+        for len in [1, 2, 17] {
+            let coefficients: Vec<_> = (0..len).map(|i| Fq::from(i * i + 2)).collect();
+            for root in [Fq::ZERO, Fq::ONE, -Fq::from(7)] {
+                let mut adjusted = coefficients.clone();
+                adjusted[0] -= eval_polynomial(&coefficients, root);
+                let expected = kate_division(&adjusted, root);
+                let mut actual = coefficients.clone();
+                divide_opening_polynomial(&mut actual, root);
+                assert_eq!(actual, expected);
+            }
+        }
+    }
 
     #[test]
     fn test_roundtrip_gwc() {
@@ -428,9 +439,17 @@ mod tests {
 
         const K: u32 = 4;
 
-        let params: ParamsKZG<Bls12> = ParamsKZG::unsafe_setup(K, OsRng);
+        let params: ParamsKZG<Bls12> = ParamsKZG::unsafe_setup(K, ChaCha20Rng::from_seed([42; 32]));
 
         let proof = create_proof::<_, CircuitTranscript<Blake2bState>>(&params);
+        let proof_sha256 = format!("{:x}", Sha256::digest(&proof));
+        // These digests were captured with the clone-based combination.
+        #[cfg(not(feature = "truncated-challenges"))]
+        let expected = "1590fc42ac6b9c328b816672f45b3238bd908d140f9a91128d8667553003e74a";
+        #[cfg(feature = "truncated-challenges")]
+        let expected = "1cae49e67876181e2c03bca01856b6da9914d9604769e0aa09bb264c75c46ba8";
+        assert_eq!(proof_sha256, expected);
+        println!("deterministic_kzg_proof_sha256={proof_sha256}");
 
         let verifier_params = params.verifier_params();
         verify::<Bls12, CircuitTranscript<Blake2bState>>(&verifier_params, &proof[..], false);
@@ -545,6 +564,28 @@ mod tests {
             .unwrap();
 
         transcript.finalize()
+    }
+}
+
+/// Add a weighted opening quotient while retaining its input for transcript evaluation.
+fn accumulate_opening_quotient<F: Field>(
+    output: &mut [F],
+    polynomial: &[F],
+    points: &[F],
+    weight: F,
+) {
+    let mut carries = vec![F::ZERO; points.len()];
+    // Each synthetic division drops the constant remainder. Feed the leading
+    // coefficients through every division in order, writing only the final terms.
+    for (index, &coefficient) in polynomial[points.len()..].iter().enumerate().rev() {
+        let mut quotient = coefficient;
+        for (&point, carry) in points.iter().zip(&mut carries) {
+            quotient += point * *carry;
+            *carry = quotient;
+        }
+        if let Some(coefficient) = output.get_mut(index) {
+            *coefficient += quotient * weight;
+        }
     }
 }
 
