@@ -15,6 +15,8 @@
 
 mod base;
 mod scalar;
+#[cfg(test)]
+mod tests;
 
 pub use base::Fp;
 pub use scalar::Fq;

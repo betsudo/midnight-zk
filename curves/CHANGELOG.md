@@ -13,6 +13,8 @@ and this project adheres to [Semantic Versioning](https://book.async.rs/overview
 ### Added
 
 ### Changed
+* Upgrade the secp256k1 and secp256r1 backends to RustCrypto 0.14 while retaining the Ledger 9 field traits and wire encodings.
+* Use explicit conversions when passing raw RustCrypto scalars or points to the Ledger 9 adapters.
 
 ### Fixed
 * Read BLS12-381 BLST generator constants without assuming native alignment on Wasm targets.
