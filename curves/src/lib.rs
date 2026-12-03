@@ -16,6 +16,9 @@ mod arithmetic;
 #[macro_use]
 mod derive;
 
+#[macro_use]
+mod legacy_rustcrypto;
+
 mod curve;
 pub mod ff_ext;
 pub mod fft;
