@@ -31,6 +31,39 @@ pub struct EvaluationDomain<F: Field> {
     barycentric_weight: F,
 }
 
+#[cfg(all(
+    unix,
+    feature = "bench-trace-phases",
+    feature = "disk-spill",
+    not(target_family = "wasm")
+))]
+pub(crate) struct FixedCosetTransforms {
+    pub(crate) report: crate::config::FixedCosetNtt,
+    backend: crate::config::FixedCosetBackend,
+    #[cfg(all(target_os = "android", feature = "vulkan-fixed-ntt-experiment"))]
+    vulkan: super::vulkan_fixed::Batch,
+}
+
+#[cfg(all(
+    unix,
+    feature = "bench-trace-phases",
+    feature = "disk-spill",
+    not(target_family = "wasm")
+))]
+impl FixedCosetTransforms {
+    pub(crate) fn new(residue_k: u32, backend: crate::config::FixedCosetBackend) -> Self {
+        Self {
+            report: crate::config::FixedCosetNtt {
+                residue_k,
+                ..Default::default()
+            },
+            backend,
+            #[cfg(all(target_os = "android", feature = "vulkan-fixed-ntt-experiment"))]
+            vulkan: super::vulkan_fixed::Batch::default(),
+        }
+    }
+}
+
 impl<F: WithSmallOrderMulGroup<3>> EvaluationDomain<F> {
     /// This constructs a new evaluation domain object based on the provided
     /// values $j, k$.
@@ -263,7 +296,8 @@ impl<F: WithSmallOrderMulGroup<3>> EvaluationDomain<F> {
         }
     }
 
-    /// Transform a base coefficient polynomial followed by zero padding in place.
+    /// Transform a base coefficient polynomial followed by zero padding in
+    /// place.
     pub(crate) fn transform_padded_coefficients(&self, values: &mut [F]) {
         assert_eq!(values.len(), self.extended_len());
         self.distribute_powers_zeta(&mut values[..self.n as usize], true);
@@ -291,26 +325,66 @@ impl<F: WithSmallOrderMulGroup<3>> EvaluationDomain<F> {
         &self,
         coefficients: &[F],
         residue: usize,
+        transforms: &mut FixedCosetTransforms,
     ) -> Polynomial<F, ExtendedLagrangeCoeff> {
+        let residue_k = transforms.report.residue_k;
         assert_eq!(coefficients.len(), self.n as usize);
-        assert!(residue < self.extended_len() / coefficients.len());
+        assert!(self.k == residue_k || self.k == residue_k + 1);
+        let residue_len = 1usize << residue_k;
+        assert!(residue < self.extended_len() / residue_len);
 
-        // For output indices residue + stride * j, the evaluation point is
-        // (g_coset * extended_omega^residue) * omega^j.
+        // At shift * omega^j, the upper half contributes shift^residue_len:
+        // (omega^j)^residue_len is 1. This keeps every k=23 Vulkan buffer
+        // within the k=22 binding limit while retaining the final index order.
         let shift = self.g_coset * self.extended_omega.pow_vartime([residue as u64]);
-        let mut values = coefficients.to_vec();
-        parallelize(&mut values, |values, start| {
-            let mut power = shift.pow_vartime([start as u64]);
-            for value in values {
-                *value *= &power;
-                power *= &shift;
-            }
-        });
-        if self.k >= 20 && std::env::var("MIDNIGHT_BENCH_FACTORED_TWIDDLES").as_deref() == Ok("1") {
-            midnight_curves::fft::fft_with_factored_twiddles(&mut values, self.omega, self.k);
+        let (lower, upper) = coefficients.split_at(residue_len);
+        let mut values = lower.to_vec();
+        let omega = if upper.is_empty() {
+            parallelize(&mut values, |values, start| {
+                let mut power = shift.pow_vartime([start as u64]);
+                for value in values {
+                    *value *= &power;
+                    power *= &shift;
+                }
+            });
+            self.omega
         } else {
-            Self::fft(&mut values, self.omega, self.k);
+            let upper_scale = shift.pow_vartime([residue_len as u64]);
+            parallelize(&mut values, |values, start| {
+                let mut power = shift.pow_vartime([start as u64]);
+                for (value, upper) in values.iter_mut().zip(&upper[start..]) {
+                    *value = (*value + *upper * upper_scale) * power;
+                    power *= &shift;
+                }
+            });
+            self.omega.square()
+        };
+        if transforms.backend != crate::config::FixedCosetBackend::Cpu {
+            #[cfg(all(target_os = "android", feature = "vulkan-fixed-ntt-experiment"))]
+            if transforms.vulkan.try_forward(
+                &mut values,
+                omega,
+                transforms.backend,
+                &mut transforms.report,
+            ) {
+                return Polynomial {
+                    values,
+                    _marker: PhantomData,
+                };
+            }
+            #[cfg(not(all(target_os = "android", feature = "vulkan-fixed-ntt-experiment")))]
+            {
+                transforms.report.vulkan_unsupported_transforms += 1;
+            }
         }
+        if residue_k >= 20
+            && std::env::var("MIDNIGHT_BENCH_FACTORED_TWIDDLES").as_deref() == Ok("1")
+        {
+            midnight_curves::fft::fft_with_factored_twiddles(&mut values, omega, residue_k);
+        } else {
+            Self::fft(&mut values, omega, residue_k);
+        }
+        transforms.report.cpu_transforms += 1;
         Polynomial {
             values,
             _marker: PhantomData,

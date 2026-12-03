@@ -50,6 +50,8 @@ mod verifier;
 use std::{io, iter};
 
 pub use circuit::*;
+#[cfg(feature = "bench-trace-phases")]
+pub use context::FixedCosetNtt;
 pub use context::{CancelToken, ProverContext, ProverPhase, ProverPhaseGuard, ProverProfiler};
 pub use cosets::CosetStoragePolicy;
 pub use error::*;

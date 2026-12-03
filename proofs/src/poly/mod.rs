@@ -20,6 +20,16 @@ use crate::utils::{arithmetic::parallelize, SerdeFormat};
 mod domain;
 mod query;
 mod view;
+#[cfg(all(target_os = "android", feature = "vulkan-fixed-ntt-experiment"))]
+pub(crate) mod vulkan_fixed;
+
+/// Compare the experimental Android transform against the CPU at an actual
+/// domain size.
+#[cfg(all(target_os = "android", feature = "vulkan-fixed-ntt-experiment"))]
+#[doc(hidden)]
+pub fn experimental_vulkan_fixed_parity(log_n: u32) -> bool {
+    (12..=22).contains(&log_n) && vulkan_fixed::parity_probe(log_n)
+}
 
 /// KZG commitment scheme
 pub mod kzg;

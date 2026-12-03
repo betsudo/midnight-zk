@@ -1,0 +1,172 @@
+// This file is part of midnight-zk.
+// Copyright (C) Midnight Foundation
+// SPDX-License-Identifier: Apache-2.0
+// Licensed under the Apache License, Version 2.0 (the "License");
+// You may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Vulkan port of the scalar-field arithmetic and Stockham pass in metal/shaders.
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+
+struct Fr { uint limbs[8]; };
+const uint P[8] = uint[8](
+    0x00000001u, 0xffffffffu, 0xfffe5bfeu, 0x53bda402u,
+    0x09a1d805u, 0x3339d808u, 0x299d7d48u, 0x73eda753u
+);
+// Return the low word and carry of two words plus a single-bit carry.
+uint add_carry(uint a, uint b, inout uint carry) {
+    uint sum = a + b;
+    uint word = sum + carry;
+    carry = uint(sum < a || word < sum);
+    return word;
+}
+uint sub_borrow(uint a, uint b, inout uint borrow) {
+    uint difference = a - b;
+    uint word = difference - borrow;
+    borrow = uint(a < b || difference < borrow);
+    return word;
+}
+Fr reduce_once(Fr v) {
+    Fr difference;
+    uint borrow = 0u;
+    [[unroll]] for (int i = 0; i < 8; ++i) {
+        difference.limbs[i] = sub_borrow(v.limbs[i], P[i], borrow);
+    }
+    return borrow == 0u ? difference : v;
+}
+Fr fr_add(Fr a, Fr b) {
+    Fr value;
+    uint carry = 0u;
+    [[unroll]] for (int i = 0; i < 8; ++i) {
+        value.limbs[i] = add_carry(a.limbs[i], b.limbs[i], carry);
+    }
+    return reduce_once(value);
+}
+Fr fr_sub(Fr a, Fr b) {
+    Fr value;
+    uint borrow = 0u;
+    [[unroll]] for (int i = 0; i < 8; ++i) {
+        value.limbs[i] = sub_borrow(a.limbs[i], b.limbs[i], borrow);
+    }
+    uint mask = 0u - borrow;
+    uint carry = 0u;
+    [[unroll]] for (int i = 0; i < 8; ++i) {
+        value.limbs[i] = add_carry(value.limbs[i], P[i] & mask, carry);
+    }
+    return value;
+}
+// The two addends may both occupy a full word. Track their carries separately.
+uint multiply_add(uint a, uint b, uint addend, inout uint high) {
+    uint product_high, product_low;
+    umulExtended(a, b, product_high, product_low);
+    uint sum = product_low + addend;
+    uint word = sum + high;
+    high = product_high + uint(sum < product_low) + uint(word < sum);
+    return word;
+}
+Fr fr_mul(Fr a, Fr b) {
+    Fr t = Fr(uint[8](0u,0u,0u,0u,0u,0u,0u,0u));
+    [[unroll]] for (int i = 0; i < 8; ++i) {
+        uint carry_a = 0u;
+        uint t0 = multiply_add(a.limbs[0], b.limbs[i], t.limbs[0], carry_a);
+        uint m = 0u - t0;
+        uint carry_p = uint(t0 != 0u);
+        [[unroll]] for (int j = 1; j < 8; ++j) {
+            uint low = multiply_add(a.limbs[j], b.limbs[i], t.limbs[j], carry_a);
+            t.limbs[j - 1] = multiply_add(m, P[j], low, carry_p);
+        }
+        t.limbs[7] = carry_p + carry_a;
+    }
+    return reduce_once(t);
+}
+
+#ifndef NTT_LOCAL_SIZE
+#define NTT_LOCAL_SIZE 128
+#endif
+layout(local_size_x = NTT_LOCAL_SIZE) in;
+layout(set = 0, binding = 0, std430) readonly buffer Input { Fr x[]; };
+layout(set = 0, binding = 1, std430) writeonly buffer Output { Fr y[]; };
+layout(set = 0, binding = 2, std430) readonly buffer Twiddles { Fr tw[]; };
+layout(push_constant) uniform Pass {
+    uint log_n;
+    uint log_r;
+    uint log_p;
+    uint log_g;
+} pc;
+
+const uint ROOT_LOG = 22u;
+const uint HI_BITS = 11u;
+const uint LO_BITS = ROOT_LOG - HI_BITS;
+const uint LO_MASK = (1u << LO_BITS) - 1u;
+const uint LO_OFFSET = 1u << HI_BITS;
+shared uint scratch[4096];
+
+Fr sh_load(uint e, uint i) {
+    Fr r;
+    for (uint limb = 0u; limb < 8u; ++limb) r.limbs[limb] = scratch[limb * e + i];
+    return r;
+}
+void sh_store(uint e, uint i, Fr v) {
+    for (uint limb = 0u; limb < 8u; ++limb) scratch[limb * e + i] = v.limbs[limb];
+}
+void main() {
+    uint d = pc.log_r;
+    uint lg = pc.log_g;
+    uint lp = pc.log_p;
+    uint e = 1u << (d + lg);
+    uint gmask = (1u << lg) - 1u;
+    uint pmask = (1u << lp) - 1u;
+    uint j0 = gl_WorkGroupID.x << lg;
+    uint lid = gl_LocalInvocationID.x;
+    uint stride_log = pc.log_n - d;
+
+    for (uint l = lid; l < e; l += NTT_LOCAL_SIZE) {
+        uint t = l >> lg;
+        uint j = j0 + (l & gmask);
+        Fr value = x[j + (t << stride_log)];
+        uint exponent = ((j & pmask) * t) << (ROOT_LOG - (lp + d));
+        if (exponent != 0u) {
+            Fr weight = tw[exponent >> LO_BITS];
+            uint lo = exponent & LO_MASK;
+            if (lo != 0u) weight = fr_mul(weight, tw[LO_OFFSET + lo]);
+            value = fr_mul(value, weight);
+        }
+        sh_store(e, l, value);
+    }
+    barrier();
+    for (uint s = d; s != 0u; --s) {
+        uint h = 1u << (s - 1u);
+        for (uint b = lid; b < e / 2u; b += NTT_LOCAL_SIZE) {
+            uint column = b & gmask;
+            uint bb = b >> lg;
+            uint j = bb & (h - 1u);
+            uint i0 = ((bb - j) << 1u) + j;
+            uint a0 = (i0 << lg) | column;
+            uint a1 = ((i0 + h) << lg) | column;
+            Fr u0 = sh_load(e, a0);
+            Fr u1 = sh_load(e, a1);
+            Fr diff = fr_sub(u0, u1);
+            if (j != 0u) diff = fr_mul(diff, tw[j << (HI_BITS - s)]);
+            sh_store(e, a0, fr_add(u0, u1));
+            sh_store(e, a1, diff);
+        }
+        barrier();
+    }
+    for (uint l = lid; l < e; l += NTT_LOCAL_SIZE) {
+        uint g = lp < lg ? l >> d : l & gmask;
+        uint r = lp < lg ? l & ((1u << d) - 1u) : l >> lg;
+        uint j = j0 + g;
+        uint k = j & pmask;
+        uint index = ((j - k) << d) + k + (r << lp);
+        y[index] = sh_load(e, ((bitfieldReverse(r) >> (32u - d)) << lg) | g);
+    }
+}

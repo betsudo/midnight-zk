@@ -10,15 +10,15 @@ use group::ff::BatchInvert;
 use rand_core::{CryptoRng, RngCore};
 
 use super::{
-    CosetStoragePolicy, Error, ProveWithPolicyError, ProverContext, ProvingKey,
     circuit::{
+        sealed::{self},
         Advice, Any, Assignment, Challenge, Circuit, Column, ConstraintSystem, Fixed, FloorPlanner,
         Instance, Selector,
-        sealed::{self},
     },
-    cosets::{Cosets, TraceColumn, build_domain_cosets, build_fixed_cosets},
+    cosets::{build_domain_cosets, build_fixed_cosets, Cosets, TraceColumn},
     evaluation::{Numerator, PermutationKeyCosets},
-    lookup, permutation, vanishing,
+    lookup, permutation, vanishing, CosetStoragePolicy, Error, ProveWithPolicyError, ProverContext,
+    ProvingKey,
 };
 #[cfg(feature = "committed-instances")]
 use crate::poly::EvaluationDomain;
@@ -28,8 +28,8 @@ use crate::{
     circuit::Value,
     plonk::{traces::ProverTrace, trash},
     poly::{
-        Coeff, LagrangeCoeff, Polynomial, PolynomialRepresentation, ProverQuery,
-        batch_invert_rational, commitment::PolynomialCommitmentScheme, polynomial_views,
+        batch_invert_rational, commitment::PolynomialCommitmentScheme, polynomial_views, Coeff,
+        LagrangeCoeff, Polynomial, PolynomialRepresentation, ProverQuery,
     },
     transcript::{Hashable, Sampleable, Transcript},
     utils::{arithmetic::eval_polynomial, rational::Rational},
@@ -972,6 +972,7 @@ fn compute_nu_poly_with_policy<F: WithSmallOrderMulGroup<3>, CS: PolynomialCommi
             &fixed_polys,
             pk.vk.get_domain(),
             policy,
+            context,
         )?)
     } else {
         None
@@ -1385,7 +1386,7 @@ fn test_create_proof() {
     use crate::{
         circuit::SimpleFloorPlanner,
         plonk::{keygen_pk, keygen_vk_with_k},
-        poly::kzg::{KZGCommitmentScheme, params::ParamsKZG},
+        poly::kzg::{params::ParamsKZG, KZGCommitmentScheme},
         transcript::CircuitTranscript,
     };
 
