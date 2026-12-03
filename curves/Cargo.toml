@@ -64,6 +64,7 @@ std = []
 serde = ["dep:serde", "dep:serde_arrays", "dep:hex"]
 portable = ["blst/portable"]
 __private_bench = []
+bench-factored-twiddles = []
 dev-curves = ["dep:halo2derive"]
 
 [[bench]]

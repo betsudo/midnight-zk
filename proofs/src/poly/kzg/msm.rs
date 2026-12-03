@@ -192,6 +192,63 @@ const fn selected_fast_path_max(native_memory: bool, wasm: bool, aarch64: bool) 
 #[allow(unsafe_code)]
 /// Wrapper over the MSM function to use the blstrs underlying function
 pub fn msm_specific<C: CurveAffine>(coeffs: &[C::Scalar], bases: &[C::Curve]) -> C::Curve {
+    #[cfg(feature = "bench-trace-phases")]
+    let _trace = CpuMsmTrace::start();
+
+    #[cfg(feature = "bench-trace-phases")]
+    {
+        const DEFAULT_CHUNK: usize = 1 << 18;
+        static CHUNK_SIZE: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+        let chunk_size = *CHUNK_SIZE.get_or_init(|| {
+            if std::env::var("MIDNIGHT_BENCH_CHUNK_CPU_MSM").as_deref() != Ok("1") {
+                return None;
+            }
+            let size = std::env::var("MIDNIGHT_BENCH_CPU_MSM_CHUNK_SIZE")
+                .ok()
+                .and_then(|value| value.parse::<usize>().ok())
+                .filter(|&size| ((1 << 12)..=DEFAULT_CHUNK).contains(&size))
+                .unwrap_or(DEFAULT_CHUNK);
+            Some(size)
+        });
+        if let Some(chunk_size) = chunk_size.filter(|&size| coeffs.len().min(bases.len()) > size) {
+            let mut result = C::Curve::identity();
+            for (coeffs, bases) in coeffs.chunks(chunk_size).zip(bases.chunks(chunk_size)) {
+                result += msm_specific_cpu::<C>(coeffs, bases);
+            }
+            return result;
+        }
+    }
+
+    msm_specific_cpu::<C>(coeffs, bases)
+}
+
+#[cfg(feature = "bench-trace-phases")]
+struct CpuMsmTrace(bool);
+
+#[cfg(feature = "bench-trace-phases")]
+impl CpuMsmTrace {
+    fn start() -> Self {
+        static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let active = *TRACE
+            .get_or_init(|| std::env::var("MIDNIGHT_BENCH_TRACE_PHASES").as_deref() == Ok("1"));
+        if active {
+            eprintln!("midnight_bench_span_begin=cpu_msm");
+        }
+        Self(active)
+    }
+}
+
+#[cfg(feature = "bench-trace-phases")]
+impl Drop for CpuMsmTrace {
+    fn drop(&mut self) {
+        if self.0 {
+            eprintln!("midnight_bench_span_end=cpu_msm");
+        }
+    }
+}
+
+#[allow(unsafe_code)]
+fn msm_specific_cpu<C: CurveAffine>(coeffs: &[C::Scalar], bases: &[C::Curve]) -> C::Curve {
     // We remove zeros (keep only non-zero coefficients)
     let (coeffs, bases): (Vec<C::Scalar>, Vec<C::Curve>) = coeffs
         .iter()

@@ -9,7 +9,7 @@ use super::{
     Argument,
 };
 use crate::{
-    plonk::evaluation::evaluate,
+    plonk::{cosets::TraceColumn, evaluation::evaluate, CosetStoragePolicy},
     poly::{
         commitment::PolynomialCommitmentScheme, Coeff, EvaluationDomain, LagrangeCoeff, Polynomial,
         PolynomialView, ProverQuery, Rotation,
@@ -21,20 +21,20 @@ use crate::{
 #[cfg_attr(feature = "bench-internal", derive(Clone))]
 #[derive(Debug)]
 pub(crate) struct Permuted<F: PrimeField> {
-    compressed_input_expression: Polynomial<F, LagrangeCoeff>,
-    permuted_input_expression: Polynomial<F, LagrangeCoeff>,
-    permuted_input_poly: Polynomial<F, Coeff>,
-    compressed_table_expression: Polynomial<F, LagrangeCoeff>,
-    permuted_table_expression: Polynomial<F, LagrangeCoeff>,
-    permuted_table_poly: Polynomial<F, Coeff>,
+    compressed_input_expression: TraceColumn<F, LagrangeCoeff>,
+    permuted_input_expression: TraceColumn<F, LagrangeCoeff>,
+    permuted_input_poly: TraceColumn<F, Coeff>,
+    compressed_table_expression: TraceColumn<F, LagrangeCoeff>,
+    permuted_table_expression: TraceColumn<F, LagrangeCoeff>,
+    permuted_table_poly: TraceColumn<F, Coeff>,
 }
 
 #[cfg_attr(feature = "bench-internal", derive(Clone))]
 #[derive(Debug)]
 pub(crate) struct Committed<F: PrimeField> {
-    pub(crate) permuted_input_poly: Polynomial<F, Coeff>,
-    pub(crate) permuted_table_poly: Polynomial<F, Coeff>,
-    pub(crate) product_poly: Polynomial<F, Coeff>,
+    pub(crate) permuted_input_poly: TraceColumn<F, Coeff>,
+    pub(crate) permuted_table_poly: TraceColumn<F, Coeff>,
+    pub(crate) product_poly: TraceColumn<F, Coeff>,
 }
 
 pub(crate) struct Evaluated<F: PrimeField> {
@@ -135,12 +135,12 @@ impl<F: WithSmallOrderMulGroup<3> + Ord + Hash> Argument<F> {
         transcript.write(&permuted_table_commitment)?;
 
         Ok(Permuted {
-            compressed_input_expression,
-            permuted_input_expression,
-            permuted_input_poly,
-            compressed_table_expression,
-            permuted_table_expression,
-            permuted_table_poly,
+            compressed_input_expression: TraceColumn::Heap(compressed_input_expression),
+            permuted_input_expression: TraceColumn::Heap(permuted_input_expression),
+            permuted_input_poly: TraceColumn::Heap(permuted_input_poly),
+            compressed_table_expression: TraceColumn::Heap(compressed_table_expression),
+            permuted_table_expression: TraceColumn::Heap(permuted_table_expression),
+            permuted_table_poly: TraceColumn::Heap(permuted_table_poly),
         })
     }
 }
@@ -179,13 +179,17 @@ impl<F: WithSmallOrderMulGroup<3>> Permuted<F> {
         // s_j(X) is the jth table expression in this lookup,
         // s'(X) is the compression of the permuted table expressions,
         // and i is the ith row of the expression.
+        let permuted_input = self.permuted_input_expression.view();
+        let permuted_table = self.permuted_table_expression.view();
+        let compressed_input = self.compressed_input_expression.view();
+        let compressed_table = self.compressed_table_expression.view();
         let mut lookup_product = vec![F::ZERO; pk.vk.n() as usize];
         // Denominator uses the permuted input expression and permuted table expression
         parallelize(&mut lookup_product, |lookup_product, start| {
             for ((lookup_product, permuted_input_value), permuted_table_value) in lookup_product
                 .iter_mut()
-                .zip(self.permuted_input_expression[start..].iter())
-                .zip(self.permuted_table_expression[start..].iter())
+                .zip(permuted_input[start..].iter())
+                .zip(permuted_table[start..].iter())
             {
                 *lookup_product = (beta + permuted_input_value) * &(gamma + permuted_table_value);
             }
@@ -204,8 +208,8 @@ impl<F: WithSmallOrderMulGroup<3>> Permuted<F> {
             for (i, product) in product.iter_mut().enumerate() {
                 let i = i + start;
 
-                *product *= &(self.compressed_input_expression[i] + &beta);
-                *product *= &(self.compressed_table_expression[i] + &gamma);
+                *product *= &(compressed_input[i] + &beta);
+                *product *= &(compressed_table[i] + &gamma);
             }
         });
 
@@ -226,18 +230,31 @@ impl<F: WithSmallOrderMulGroup<3>> Permuted<F> {
 
         // Compute the evaluations of the lookup product polynomial
         // over our domain, starting with z[0] = 1
-        let z = iter::once(F::ONE)
-            .chain(lookup_product)
-            .scan(F::ONE, |state, cur| {
-                *state *= &cur;
-                Some(*state)
-            })
-            // Take all rows including the "last" row which should
-            // be a boolean (and ideally 1, else soundness is broken)
-            .take(pk.vk.n() as usize - blinding_factors)
-            // Chain random blinding factors.
-            .chain((0..blinding_factors).map(|_| F::random(&mut *rng)))
-            .collect::<Vec<_>>();
+        let usable = pk.vk.n() as usize - blinding_factors;
+        #[cfg(feature = "bench-trace-phases")]
+        let reuse = std::env::var("MIDNIGHT_BENCH_REUSE_PRODUCT_BUFFERS").as_deref() == Ok("1");
+        #[cfg(not(feature = "bench-trace-phases"))]
+        let reuse = false;
+        let z = if reuse {
+            crate::plonk::permutation::prefix_products_in_place(
+                &mut lookup_product[..usable],
+                F::ONE,
+            );
+            for blind in &mut lookup_product[usable..] {
+                *blind = F::random(&mut *rng);
+            }
+            lookup_product
+        } else {
+            iter::once(F::ONE)
+                .chain(lookup_product)
+                .scan(F::ONE, |state, cur| {
+                    *state *= &cur;
+                    Some(*state)
+                })
+                .take(usable)
+                .chain((0..blinding_factors).map(|_| F::random(&mut *rng)))
+                .collect::<Vec<_>>()
+        };
         assert_eq!(z.len(), pk.vk.n() as usize);
         let z = pk.vk.domain.lagrange_from_vec(z);
 
@@ -256,16 +273,16 @@ impl<F: WithSmallOrderMulGroup<3>> Permuted<F> {
             //   + ... + s_{m-1}(X) + \gamma)
             for i in 0..u {
                 let mut left = z[i + 1];
-                let permuted_input_value = &self.permuted_input_expression[i];
+                let permuted_input_value = &permuted_input[i];
 
-                let permuted_table_value = &self.permuted_table_expression[i];
+                let permuted_table_value = &permuted_table[i];
 
                 left *= &(beta + permuted_input_value);
                 left *= &(gamma + permuted_table_value);
 
                 let mut right = z[i];
-                let mut input_term = self.compressed_input_expression[i];
-                let mut table_term = self.compressed_table_expression[i];
+                let mut input_term = compressed_input[i];
+                let mut table_term = compressed_table[i];
 
                 input_term += &(beta);
                 table_term += &(gamma);
@@ -289,7 +306,7 @@ impl<F: WithSmallOrderMulGroup<3>> Permuted<F> {
         Ok(Committed::<F> {
             permuted_input_poly: self.permuted_input_poly,
             permuted_table_poly: self.permuted_table_poly,
-            product_poly: z,
+            product_poly: TraceColumn::Heap(z),
         })
     }
 }
@@ -340,26 +357,29 @@ impl<F: WithSmallOrderMulGroup<3>> Evaluated<F> {
 
         iter::empty()
             // Open lookup product commitments at x
-            .chain(Some(ProverQuery::new(x, &self.constructed.product_poly)))
-            // Open lookup input commitments at x
-            .chain(Some(ProverQuery::new(
+            .chain(Some(ProverQuery::from_view(
                 x,
-                &self.constructed.permuted_input_poly,
+                self.constructed.product_poly.view(),
+            )))
+            // Open lookup input commitments at x
+            .chain(Some(ProverQuery::from_view(
+                x,
+                self.constructed.permuted_input_poly.view(),
             )))
             // Open lookup table commitments at x
-            .chain(Some(ProverQuery::new(
+            .chain(Some(ProverQuery::from_view(
                 x,
-                &self.constructed.permuted_table_poly,
+                self.constructed.permuted_table_poly.view(),
             )))
             // Open lookup input commitments at x_inv
-            .chain(Some(ProverQuery::new(
+            .chain(Some(ProverQuery::from_view(
                 x_inv,
-                &self.constructed.permuted_input_poly,
+                self.constructed.permuted_input_poly.view(),
             )))
             // Open lookup product commitments at x_next
-            .chain(Some(ProverQuery::new(
+            .chain(Some(ProverQuery::from_view(
                 x_next,
-                &self.constructed.product_poly,
+                self.constructed.product_poly.view(),
             )))
     }
 }
@@ -455,4 +475,31 @@ where
         domain.lagrange_from_vec(permuted_input_expression),
         domain.lagrange_from_vec(permuted_table_coeffs),
     ))
+}
+
+impl<F: PrimeField> Permuted<F> {
+    pub(crate) fn store(self, k: u32, policy: &CosetStoragePolicy) -> std::io::Result<Self> {
+        Ok(Self {
+            compressed_input_expression: self
+                .compressed_input_expression
+                .store_if_owned(k, policy)?,
+            permuted_input_expression: self.permuted_input_expression.store_if_owned(k, policy)?,
+            permuted_input_poly: self.permuted_input_poly.store_if_owned(k, policy)?,
+            compressed_table_expression: self
+                .compressed_table_expression
+                .store_if_owned(k, policy)?,
+            permuted_table_expression: self.permuted_table_expression.store_if_owned(k, policy)?,
+            permuted_table_poly: self.permuted_table_poly.store_if_owned(k, policy)?,
+        })
+    }
+}
+
+impl<F: PrimeField> Committed<F> {
+    pub(crate) fn store(self, k: u32, policy: &CosetStoragePolicy) -> std::io::Result<Self> {
+        Ok(Self {
+            permuted_input_poly: self.permuted_input_poly.store_if_owned(k, policy)?,
+            permuted_table_poly: self.permuted_table_poly.store_if_owned(k, policy)?,
+            product_poly: self.product_poly.store_if_owned(k, policy)?,
+        })
+    }
 }

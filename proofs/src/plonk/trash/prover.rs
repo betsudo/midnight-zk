@@ -2,9 +2,9 @@ use ff::{FromUniformBytes, PrimeField, WithSmallOrderMulGroup};
 
 use super::{super::Error, Argument};
 use crate::{
-    plonk::evaluation::evaluate,
+    plonk::{cosets::TraceColumn, evaluation::evaluate, CosetStoragePolicy},
     poly::{
-        commitment::PolynomialCommitmentScheme, Coeff, EvaluationDomain, LagrangeCoeff, Polynomial,
+        commitment::PolynomialCommitmentScheme, Coeff, EvaluationDomain, LagrangeCoeff,
         PolynomialView, ProverQuery,
     },
     transcript::{Hashable, Transcript},
@@ -14,7 +14,7 @@ use crate::{
 #[cfg_attr(feature = "bench-internal", derive(Clone))]
 #[derive(Debug)]
 pub(crate) struct Committed<F: PrimeField> {
-    pub(crate) trash_poly: Polynomial<F, Coeff>,
+    pub(crate) trash_poly: TraceColumn<F, Coeff>,
 }
 
 pub(crate) struct Evaluated<F: PrimeField>(Committed<F>);
@@ -62,11 +62,19 @@ impl<F: WithSmallOrderMulGroup<3> + Ord> Argument<F> {
         // Hash permuted input commitment
         transcript.write(&trash_commitment)?;
 
-        Ok(Committed { trash_poly })
+        Ok(Committed {
+            trash_poly: TraceColumn::Heap(trash_poly),
+        })
     }
 }
 
 impl<F: WithSmallOrderMulGroup<3>> Committed<F> {
+    pub(crate) fn store(self, k: u32, policy: &CosetStoragePolicy) -> std::io::Result<Self> {
+        Ok(Self {
+            trash_poly: self.trash_poly.store_if_owned(k, policy)?,
+        })
+    }
+
     pub(crate) fn evaluate<T>(self, x: F, transcript: &mut T) -> Result<Evaluated<F>, Error>
     where
         F: Hashable<T::Hash>,
@@ -81,6 +89,6 @@ impl<F: WithSmallOrderMulGroup<3>> Committed<F> {
 
 impl<F: WithSmallOrderMulGroup<3>> Evaluated<F> {
     pub(crate) fn open(&self, x: F) -> impl Iterator<Item = ProverQuery<'_, F>> + Clone {
-        vec![ProverQuery::new(x, &self.0.trash_poly)].into_iter()
+        vec![ProverQuery::from_view(x, self.0.trash_poly.view())].into_iter()
     }
 }

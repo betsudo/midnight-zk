@@ -13,6 +13,12 @@ pub(crate) mod keygen;
 pub(crate) mod prover;
 pub(crate) mod verifier;
 
+#[cfg(all(
+    feature = "disk-spill",
+    not(target_family = "wasm"),
+    feature = "bench-trace-phases"
+))]
+use std::sync::Arc;
 use std::{io, iter};
 
 use ff::{PrimeField, WithSmallOrderMulGroup};
@@ -27,6 +33,25 @@ use crate::{
     poly::{commitment::PolynomialCommitmentScheme, EvaluationDomain},
     utils::helpers::{byte_length, ProcessedSerdeObject},
 };
+
+/// Allocate a separate vector of products of preceding ratios.
+pub(super) fn prefix_products<F: ff::Field>(ratios: &[F], initial: F) -> Vec<F> {
+    let mut products = Vec::with_capacity(ratios.len());
+    products.push(initial);
+    for (row, ratio) in ratios.iter().take(ratios.len().saturating_sub(1)).enumerate() {
+        products.push(products[row] * *ratio);
+    }
+    products
+}
+
+/// Write the product of preceding ratios into each row.
+pub(super) fn prefix_products_in_place<F: ff::Field>(ratios: &mut [F], mut product: F) {
+    for ratio in ratios {
+        let next = product * *ratio;
+        *ratio = product;
+        product = next;
+    }
+}
 
 /// A permutation argument.
 #[derive(Debug, Clone)]
@@ -137,9 +162,46 @@ impl<F: PrimeField, CS: PolynomialCommitmentScheme<F>> VerifyingKey<F, CS> {
 /// The proving key for a single permutation argument.
 #[derive(Clone, Debug)]
 pub(crate) struct ProvingKey<F: PrimeField> {
-    pub(crate) permutations: Vec<Polynomial<F, LagrangeCoeff>>,
-    pub(crate) polys: Vec<Polynomial<F, Coeff>>,
+    permutations: Vec<Polynomial<F, LagrangeCoeff>>,
+    polys: Vec<Polynomial<F, Coeff>>,
     pub(crate) cosets: Vec<Polynomial<F, ExtendedLagrangeCoeff>>,
+    #[cfg(all(feature = "disk-spill", not(target_family = "wasm")))]
+    evaluations_mmap: Option<std::sync::Arc<super::mmap_pk::MmappedPolys<F, LagrangeCoeff>>>,
+    #[cfg(all(feature = "disk-spill", not(target_family = "wasm")))]
+    coefficients_mmap: Option<std::sync::Arc<super::mmap_pk::MmappedPolys<F, Coeff>>>,
+}
+
+impl<F: PrimeField> ProvingKey<F> {
+    pub(super) fn evaluation_views(
+        &self,
+    ) -> Vec<crate::poly::PolynomialView<'_, F, LagrangeCoeff>> {
+        #[cfg(all(feature = "disk-spill", not(target_family = "wasm")))]
+        if let Some(mapped) = &self.evaluations_mmap {
+            return mapped.views();
+        }
+        crate::poly::polynomial_views(&self.permutations)
+    }
+
+    pub(super) fn coefficient_views(&self) -> Vec<crate::poly::PolynomialView<'_, F, Coeff>> {
+        #[cfg(all(feature = "disk-spill", not(target_family = "wasm")))]
+        if let Some(mapped) = &self.coefficients_mmap {
+            return mapped.views();
+        }
+        crate::poly::polynomial_views(&self.polys)
+    }
+
+    #[cfg(all(
+        unix,
+        feature = "bench-trace-phases",
+        feature = "disk-spill",
+        not(target_family = "wasm")
+    ))]
+    pub(super) fn advise_evaluation_reads(&self, advice: memmap2::Advice) -> io::Result<()> {
+        match &self.evaluations_mmap {
+            Some(mapped) => mapped.advise_reads(advice),
+            None => Ok(()),
+        }
+    }
 }
 
 impl<F: WithSmallOrderMulGroup<3> + SerdeObject> ProvingKey<F> {
@@ -165,13 +227,46 @@ impl<F: WithSmallOrderMulGroup<3> + SerdeObject> ProvingKey<F> {
             permutations,
             polys,
             cosets,
+            #[cfg(all(feature = "disk-spill", not(target_family = "wasm")))]
+            evaluations_mmap: None,
+            #[cfg(all(feature = "disk-spill", not(target_family = "wasm")))]
+            coefficients_mmap: None,
+        })
+    }
+
+    #[cfg(all(
+        feature = "disk-spill",
+        not(target_family = "wasm"),
+        feature = "bench-trace-phases"
+    ))]
+    pub(super) fn read_mapped<R: io::Read>(
+        reader: &mut R,
+        format: SerdeFormat,
+        domain: &EvaluationDomain<F>,
+        argument: &Argument,
+        spill_dir: Option<&std::path::Path>,
+    ) -> io::Result<Self> {
+        let (evaluations, coefficients) = super::read_mapped_key_columns(
+            reader,
+            format,
+            domain,
+            argument.columns.len(),
+            spill_dir,
+        )?;
+
+        Ok(Self {
+            permutations: Vec::new(),
+            polys: Vec::new(),
+            cosets: Vec::new(),
+            evaluations_mmap: Some(Arc::new(evaluations)),
+            coefficients_mmap: Some(Arc::new(coefficients)),
         })
     }
 
     /// Writes proving key for a single permutation argument to buffer using
     /// `Polynomial::write`.
     pub(super) fn write<W: io::Write>(&self, writer: &mut W) -> io::Result<()> {
-        write_polynomial_slice(&self.permutations, writer)?;
+        write_polynomial_slice(&self.evaluation_views(), writer)?;
         Ok(())
     }
 }

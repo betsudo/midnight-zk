@@ -29,26 +29,11 @@ where
 ///
 /// This will use multithreading if beneficial.
 pub fn best_fft<Scalar: Field, G: FftGroup<Scalar>>(a: &mut [G], omega: Scalar, log_n: u32) {
-    fn bitreverse(mut n: usize, l: usize) -> usize {
-        let mut r = 0;
-        for _ in 0..l {
-            r = (r << 1) | (n & 1);
-            n >>= 1;
-        }
-        r
-    }
-
     let threads = rayon::current_num_threads();
     let log_threads = threads.ilog2();
     let n = a.len();
     assert_eq!(n, 1 << log_n);
-
-    for k in 0..n {
-        let rk = bitreverse(k, log_n as usize);
-        if k < rk {
-            a.swap(rk, k);
-        }
-    }
+    bit_reverse_in_place(a, log_n);
 
     // precompute twiddle factors
     let twiddles: Vec<_> = (0..(n / 2))
@@ -90,12 +75,83 @@ pub fn best_fft<Scalar: Field, G: FftGroup<Scalar>>(a: &mut [G], omega: Scalar, 
     }
 }
 
+/// Run the same radix-2 FFT with two small power tables for the twiddle factors.
+///
+/// The split exponent representation keeps the support tables proportional to
+/// the square root of the domain. Each lookup combines its high and low powers.
+#[cfg(feature = "bench-factored-twiddles")]
+pub fn fft_with_factored_twiddles<Scalar: Field, G: FftGroup<Scalar>>(
+    a: &mut [G],
+    omega: Scalar,
+    log_n: u32,
+) {
+    let n = a.len();
+    assert_eq!(n, 1 << log_n);
+    if log_n <= 1 {
+        best_fft(a, omega, log_n);
+        return;
+    }
+
+    let factor_bits = (log_n - 1).div_ceil(2);
+    let factor_len = 1usize << factor_bits;
+    let mask = factor_len - 1;
+    let high_root = omega.pow_vartime([factor_len as u64, 0, 0, 0]);
+    let powers = |root, count| {
+        let mut powers = Vec::with_capacity(count);
+        let mut current = Scalar::ONE;
+        for _ in 0..count {
+            powers.push(current);
+            current *= &root;
+        }
+        powers
+    };
+    let low = powers(omega, factor_len);
+    let high = powers(high_root, (n / 2).div_ceil(factor_len));
+    bit_reverse_in_place(a, log_n);
+    let twiddle = |index: usize| {
+        let high = high[index >> factor_bits];
+        let low_index = index & mask;
+        if low_index == 0 {
+            high
+        } else {
+            high * low[low_index]
+        }
+    };
+    recursive_butterflies_with_lookup(a, n, 1, &twiddle);
+}
+
+fn bit_reverse_in_place<G>(values: &mut [G], log_n: u32) {
+    fn bitreverse(mut index: usize, log_n: u32) -> usize {
+        let mut reversed = 0;
+        for _ in 0..log_n {
+            reversed = (reversed << 1) | (index & 1);
+            index >>= 1;
+        }
+        reversed
+    }
+    for index in 0..values.len() {
+        let reversed = bitreverse(index, log_n);
+        if index < reversed {
+            values.swap(index, reversed);
+        }
+    }
+}
+
 /// This perform recursive butterfly arithmetic
 pub fn recursive_butterfly_arithmetic<Scalar: Field, G: FftGroup<Scalar>>(
     a: &mut [G],
     n: usize,
     twiddle_chunk: usize,
     twiddles: &[Scalar],
+) {
+    recursive_butterflies_with_lookup(a, n, twiddle_chunk, &|index| twiddles[index]);
+}
+
+fn recursive_butterflies_with_lookup<Scalar: Field, G: FftGroup<Scalar>>(
+    a: &mut [G],
+    n: usize,
+    twiddle_chunk: usize,
+    twiddle_at: &(impl Fn(usize) -> Scalar + Sync),
 ) {
     if n == 2 {
         let t = a[1];
@@ -105,8 +161,8 @@ pub fn recursive_butterfly_arithmetic<Scalar: Field, G: FftGroup<Scalar>>(
     } else {
         let (left, right) = a.split_at_mut(n / 2);
         rayon::join(
-            || recursive_butterfly_arithmetic(left, n / 2, twiddle_chunk * 2, twiddles),
-            || recursive_butterfly_arithmetic(right, n / 2, twiddle_chunk * 2, twiddles),
+            || recursive_butterflies_with_lookup(left, n / 2, twiddle_chunk * 2, twiddle_at),
+            || recursive_butterflies_with_lookup(right, n / 2, twiddle_chunk * 2, twiddle_at),
         );
 
         // case when twiddle factor is one
@@ -119,10 +175,34 @@ pub fn recursive_butterfly_arithmetic<Scalar: Field, G: FftGroup<Scalar>>(
 
         left.iter_mut().zip(right.iter_mut()).enumerate().for_each(|(i, (a, b))| {
             let mut t = *b;
-            t *= &twiddles[(i + 1) * twiddle_chunk];
+            t *= &twiddle_at((i + 1) * twiddle_chunk);
             *b = *a;
             *a += &t;
             *b -= &t;
         });
+    }
+}
+
+#[cfg(all(test, feature = "bench-factored-twiddles"))]
+mod tests {
+    use super::*;
+    use crate::Fq;
+    use ff::PrimeField;
+
+    #[test]
+    fn factored_twiddles_match_full_table() {
+        for log_n in 0..=10 {
+            let mut omega = Fq::ROOT_OF_UNITY;
+            for _ in log_n..Fq::S {
+                omega = omega.square();
+            }
+            let input: Vec<_> =
+                (0..1 << log_n).map(|index| Fq::from((3 * index + 1) as u64)).collect();
+            let mut expected = input.clone();
+            let mut actual = input;
+            best_fft(&mut expected, omega, log_n);
+            fft_with_factored_twiddles(&mut actual, omega, log_n);
+            assert_eq!(actual, expected);
+        }
     }
 }

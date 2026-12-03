@@ -118,8 +118,9 @@ impl Assembly {
         self,
         domain: &EvaluationDomain<F>,
         p: &Argument,
+        build_cosets: bool,
     ) -> ProvingKey<F> {
-        build_pk::<_>(domain, p, |i, j| self.mapping[i][j])
+        build_pk::<_>(domain, p, |i, j| self.mapping[i][j], build_cosets)
     }
 
     /// Returns columns that participate in the permutation argument.
@@ -139,6 +140,7 @@ pub(crate) fn build_pk<F: WithSmallOrderMulGroup<3>>(
     domain: &EvaluationDomain<F>,
     p: &Argument,
     mapping: impl Fn(usize, usize) -> (usize, usize) + Sync,
+    build_cosets: bool,
 ) -> ProvingKey<F> {
     // Compute [omega^0, omega^1, ..., omega^{params.n - 1}]
     let mut omega_powers = vec![F::ZERO; domain.n as usize];
@@ -182,12 +184,20 @@ pub(crate) fn build_pk<F: WithSmallOrderMulGroup<3>>(
         });
     }
 
-    let (polys, cosets) = compute_polys_and_cosets::<F>(domain, p, &permutations);
+    let (polys, cosets) = if build_cosets {
+        compute_polys_and_cosets::<F>(domain, p, &permutations)
+    } else {
+        (compute_polys(domain, p, &permutations), Vec::new())
+    };
 
     ProvingKey {
         permutations,
         polys,
         cosets,
+        #[cfg(all(feature = "disk-spill", not(target_family = "wasm")))]
+        evaluations_mmap: None,
+        #[cfg(all(feature = "disk-spill", not(target_family = "wasm")))]
+        coefficients_mmap: None,
     }
 }
 

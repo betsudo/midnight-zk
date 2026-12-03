@@ -6,10 +6,12 @@ use rand_core::{CryptoRng, RngCore};
 
 use super::{super::circuit::Any, Argument, ProvingKey};
 use crate::{
-    plonk::{self, Error},
+    plonk::{
+        self, cosets::TraceColumn, CosetStoragePolicy, Error, ProveWithPolicyError, ProverContext,
+    },
     poly::{
-        commitment::PolynomialCommitmentScheme, Coeff, LagrangeCoeff, Polynomial, PolynomialView,
-        ProverQuery, Rotation,
+        commitment::PolynomialCommitmentScheme, Coeff, LagrangeCoeff, PolynomialView, ProverQuery,
+        Rotation,
     },
     transcript::{Hashable, Transcript},
     utils::arithmetic::{eval_polynomial, parallelize},
@@ -18,7 +20,7 @@ use crate::{
 #[cfg_attr(feature = "bench-internal", derive(Clone))]
 #[derive(Debug)]
 pub(crate) struct CommittedSet<F: PrimeField> {
-    pub(crate) permutation_product_poly: Polynomial<F, Coeff>,
+    pub(crate) permutation_product_poly: TraceColumn<F, Coeff>,
 }
 
 #[cfg_attr(feature = "bench-internal", derive(Clone))]
@@ -47,9 +49,11 @@ impl Argument {
         instance: &[PolynomialView<'_, F, LagrangeCoeff>],
         beta: F,
         gamma: F,
+        storage: &CosetStoragePolicy,
+        context: Option<&ProverContext>,
         rng: &mut (impl RngCore + CryptoRng),
         transcript: &mut T,
-    ) -> Result<Committed<F>, Error>
+    ) -> Result<Committed<F>, ProveWithPolicyError>
     where
         CS::Commitment: Hashable<T::Hash>,
     {
@@ -71,8 +75,9 @@ impl Argument {
 
         let mut sets = vec![];
 
+        let permutation_values = pkey.evaluation_views();
         for (columns, permutations) in
-            self.columns.chunks(chunk_len).zip(pkey.permutations.chunks(chunk_len))
+            self.columns.chunks(chunk_len).zip(permutation_values.chunks(chunk_len))
         {
             // Goal is to compute the products of fractions
             //
@@ -82,6 +87,7 @@ impl Argument {
             // where p_j(X) is the jth column in this permutation,
             // and i is the ith row of the column.
 
+            let denominator_span = context.map(|context| context.span("permutation.denominators"));
             let mut modified_values = vec![F::ONE; domain.n as usize];
 
             // Iterate over each column of the permutation
@@ -101,12 +107,29 @@ impl Argument {
                     }
                 });
             }
+            drop(denominator_span);
 
             // Invert to obtain the denominator for the permutation product polynomial
-            modified_values.batch_invert();
+            let inversion_span = context.map(|context| context.span("permutation.inversion"));
+            #[cfg(feature = "bench-trace-phases")]
+            let bounded_inversion =
+                std::env::var("MIDNIGHT_BENCH_BOUND_PERMUTATION_INVERSION").as_deref() == Ok("1");
+            #[cfg(not(feature = "bench-trace-phases"))]
+            let bounded_inversion = false;
+            if bounded_inversion {
+                // Invert independent groups to bound the prefix-product scratch.
+                // BatchInvert handles zero entries identically within each group.
+                for chunk in modified_values.chunks_mut(1 << 16) {
+                    chunk.batch_invert();
+                }
+            } else {
+                modified_values.batch_invert();
+            }
+            drop(inversion_span);
 
             // Iterate over each column again, this time finishing the computation
             // of the entire fraction by computing the numerators
+            let numerator_span = context.map(|context| context.span("permutation.numerators"));
             let omega = domain.get_omega();
             for &column in columns.iter() {
                 let values = match column.column_type() {
@@ -126,6 +149,7 @@ impl Argument {
                 });
                 deltaomega *= &F::DELTA;
             }
+            drop(numerator_span);
 
             // The modified_values vector is a vector of products of fractions
             // of the form
@@ -138,12 +162,17 @@ impl Argument {
 
             // Compute the evaluations of the permutation product polynomial
             // over our domain, starting with z[0] = 1
-            let mut z = Vec::with_capacity(domain.n as usize);
-            z.push(last_z);
-            for row in 1..(domain.n as usize) {
-                let tmp = z[row - 1] * &modified_values[row - 1];
-                z.push(tmp);
-            }
+            let prefix_span = context.map(|context| context.span("permutation.prefix"));
+            #[cfg(feature = "bench-trace-phases")]
+            let reuse = std::env::var("MIDNIGHT_BENCH_REUSE_PRODUCT_BUFFERS").as_deref() == Ok("1");
+            #[cfg(not(feature = "bench-trace-phases"))]
+            let reuse = false;
+            let z = if reuse {
+                super::prefix_products_in_place(&mut modified_values, last_z);
+                modified_values
+            } else {
+                super::prefix_products(&modified_values, last_z)
+            };
             let mut z = domain.lagrange_from_vec(z);
             // Set blinding factors
             for z in &mut z[domain.n as usize - blinding_factors..] {
@@ -151,15 +180,28 @@ impl Argument {
             }
             // Set new last_z
             last_z = z[domain.n as usize - (blinding_factors + 1)];
+            drop(prefix_span);
 
-            let permutation_product_commitment = CS::commit_lagrange(params, &z);
-            let permutation_product_poly = domain.lagrange_to_coeff(z);
+            let permutation_product_commitment = {
+                let _span = context.map(|context| context.span("permutation.msm"));
+                CS::commit_lagrange(params, &z)
+            };
+            let permutation_product_poly = {
+                let _span = context.map(|context| context.span("permutation.ifft"));
+                domain.lagrange_to_coeff(z)
+            };
 
             // Hash the permutation product commitment
-            transcript.write(&permutation_product_commitment)?;
+            transcript.write(&permutation_product_commitment).map_err(Error::from)?;
 
+            // Store each finished set before allocating the next product.
+            let _span = context.map(|context| context.span("permutation.spill"));
             sets.push(CommittedSet {
-                permutation_product_poly,
+                permutation_product_poly: TraceColumn::store(
+                    permutation_product_poly,
+                    domain.k(),
+                    storage,
+                )?,
             });
         }
 
@@ -250,10 +292,13 @@ impl<F: WithSmallOrderMulGroup<3>> Evaluated<F> {
             .chain(self.constructed.sets.iter().flat_map(move |set| {
                 iter::empty()
                     // Open permutation product commitments at x and \omega x
-                    .chain(Some(ProverQuery::new(x, &set.permutation_product_poly)))
-                    .chain(Some(ProverQuery::new(
+                    .chain(Some(ProverQuery::from_view(
+                        x,
+                        set.permutation_product_poly.view(),
+                    )))
+                    .chain(Some(ProverQuery::from_view(
                         x_next,
-                        &set.permutation_product_poly,
+                        set.permutation_product_poly.view(),
                     )))
             }))
             // Open it at \omega^{last} x for all but the last set. This rotation is only
@@ -261,7 +306,10 @@ impl<F: WithSmallOrderMulGroup<3>> Evaluated<F> {
             // that is gated on l_0.
             .chain(
                 self.constructed.sets.iter().rev().skip(1).flat_map(move |set| {
-                    Some(ProverQuery::new(x_last, &set.permutation_product_poly))
+                    Some(ProverQuery::from_view(
+                        x_last,
+                        set.permutation_product_poly.view(),
+                    ))
                 }),
             )
     }

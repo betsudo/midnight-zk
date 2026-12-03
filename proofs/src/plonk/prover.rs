@@ -6,6 +6,7 @@ use std::{
 };
 
 use ff::{Field, FromUniformBytes, PrimeField, WithSmallOrderMulGroup};
+use group::ff::BatchInvert;
 use rand_core::{CryptoRng, RngCore};
 
 use super::{
@@ -14,19 +15,21 @@ use super::{
         Advice, Any, Assignment, Challenge, Circuit, Column, ConstraintSystem, Fixed, FloorPlanner,
         Instance, Selector,
     },
-    cosets::{build_cosets, Cosets},
+    cosets::{build_domain_cosets, build_fixed_cosets, Cosets, TraceColumn},
+    evaluation::{Numerator, PermutationKeyCosets},
     lookup, permutation, vanishing, CosetStoragePolicy, Error, ProveWithPolicyError, ProverContext,
     ProvingKey,
 };
 #[cfg(feature = "committed-instances")]
 use crate::poly::EvaluationDomain;
+#[cfg(feature = "bench-internal")]
+use crate::poly::ExtendedLagrangeCoeff;
 use crate::{
     circuit::Value,
     plonk::{traces::ProverTrace, trash},
     poly::{
         batch_invert_rational, commitment::PolynomialCommitmentScheme, polynomial_views, Coeff,
-        ExtendedLagrangeCoeff, LagrangeCoeff, Polynomial, PolynomialRepresentation, PolynomialView,
-        ProverQuery,
+        LagrangeCoeff, Polynomial, PolynomialRepresentation, ProverQuery,
     },
     transcript::{Hashable, Sampleable, Transcript},
     utils::{arithmetic::eval_polynomial, rational::Rational},
@@ -109,29 +112,58 @@ where
     let instance = compute_instances(params, pk, instances, nb_committed_instances, transcript)?;
     ctx.checkpoint("trace.instances")?;
 
-    let (advice, challenges) = parse_advices(params, pk, circuits, instances, transcript, rng)?;
+    let (advice, challenges) = {
+        let _phase = ctx.span("trace.advice");
+        parse_advices(params, pk, circuits, instances, transcript, rng, ctx)?
+    };
     ctx.checkpoint("trace.advice")?;
+    let advice_policy = if cfg!(feature = "bench-trace-phases")
+        && std::env::var("MIDNIGHT_BENCH_MAP_TRACE_ADVICE").as_deref() == Ok("1")
+    {
+        ctx.config.coset_policy()
+    } else {
+        CosetStoragePolicy::Heap
+    };
+    let advice = {
+        let _span = ctx.span("trace.store_advice");
+        advice
+            .into_iter()
+            .map(|row| {
+                row.advice_polys
+                    .into_iter()
+                    .map(|column| TraceColumn::store(column, domain.k(), &advice_policy))
+                    .collect::<std::io::Result<Vec<_>>>()
+            })
+            .collect::<std::io::Result<Vec<_>>>()?
+    };
     let fixed_values = pk.fixed_values_views();
-    let advice_values: Vec<_> =
-        advice.iter().map(|row| polynomial_views(&row.advice_polys)).collect();
+    let advice_values: Vec<_> = advice.iter().map(|row| polynomial_views(row)).collect();
     let instance_values: Vec<_> =
         instance.iter().map(|row| polynomial_views(&row.instance_values)).collect();
 
     // Sample theta challenge for keeping lookup columns linearly independent
     let theta: F = transcript.squeeze_challenge();
 
+    let argument_policy = if cfg!(feature = "bench-trace-phases")
+        && std::env::var("MIDNIGHT_BENCH_MAP_TRACE_ARGUMENTS").as_deref() == Ok("1")
+    {
+        ctx.config.coset_policy()
+    } else {
+        CosetStoragePolicy::Heap
+    };
+    let lookup_span = ctx.span("trace.build_lookups");
     let lookups: Vec<Vec<lookup::prover::Permuted<F>>> = instance_values
         .iter()
         .zip(advice_values.iter())
         .map(
-            |(instance_values, advice_values)| -> Result<Vec<_>, Error> {
+            |(instance_values, advice_values)| -> Result<Vec<_>, ProveWithPolicyError> {
                 // Construct and commit to permuted values for each lookup
                 pk.vk
                     .cs
                     .lookups
                     .iter()
                     .map(|lookup| {
-                        lookup.commit_permuted(
+                        let permuted = lookup.commit_permuted(
                             pk,
                             params,
                             domain,
@@ -142,12 +174,14 @@ where
                             &challenges,
                             rng,
                             transcript,
-                        )
+                        )?;
+                        Ok(permuted.store(domain.k(), &argument_policy)?)
                     })
                     .collect()
             },
         )
         .collect::<Result<Vec<_>, _>>()?;
+    drop(lookup_span);
     ctx.checkpoint("trace.lookups")?;
 
     // Sample beta challenge
@@ -157,7 +191,25 @@ where
     let gamma: F = transcript.squeeze_challenge();
 
     // Commit to permutations.
-    let permutations: Vec<permutation::prover::Committed<F>> = instance_values
+    let permutation_span = ctx.span("trace.commit_permutations");
+    #[cfg(all(
+        unix,
+        feature = "bench-trace-phases",
+        feature = "disk-spill",
+        not(target_family = "wasm")
+    ))]
+    let limited_reads =
+        std::env::var("MIDNIGHT_BENCH_PERMUTATION_LIMIT_READ_AHEAD").as_deref() == Ok("1");
+    #[cfg(all(
+        unix,
+        feature = "bench-trace-phases",
+        feature = "disk-spill",
+        not(target_family = "wasm")
+    ))]
+    if limited_reads {
+        advise_permutation_inputs(pk, &advice, memmap2::Advice::Random);
+    }
+    let permutations: Result<Vec<_>, _> = instance_values
         .iter()
         .zip(advice_values.iter())
         .map(|(instance_values, advice_values)| {
@@ -170,39 +222,65 @@ where
                 instance_values,
                 beta,
                 gamma,
+                &argument_policy,
+                Some(ctx),
                 rng,
                 transcript,
             )
         })
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect();
+    #[cfg(all(
+        unix,
+        feature = "bench-trace-phases",
+        feature = "disk-spill",
+        not(target_family = "wasm")
+    ))]
+    if limited_reads {
+        advise_permutation_inputs(pk, &advice, memmap2::Advice::Normal);
+    }
+    let permutations = permutations?;
+    drop(permutation_span);
     ctx.checkpoint("trace.permutations")?;
 
+    let lookup_product_span = ctx.span("trace.commit_lookup_products");
     let lookups: Vec<Vec<lookup::prover::Committed<F>>> = lookups
         .into_iter()
-        .map(|lookups| -> Result<Vec<_>, _> {
+        .map(|lookups| -> Result<Vec<_>, ProveWithPolicyError> {
             // Construct and commit to products for each lookup
             lookups
                 .into_iter()
-                .map(|lookup| lookup.commit_product(pk, params, beta, gamma, rng, transcript))
+                .map(|lookup| {
+                    let committed =
+                        lookup.commit_product(pk, params, beta, gamma, rng, transcript)?;
+                    Ok(committed.store(domain.k(), &argument_policy)?)
+                })
                 .collect::<Result<Vec<_>, _>>()
         })
         .collect::<Result<Vec<_>, _>>()?;
+    drop(lookup_product_span);
     ctx.checkpoint("trace.lookup_products")?;
 
     // Trash argument
     let trash_challenge: F = transcript.squeeze_challenge();
+    let retained_trace_policy = if cfg!(feature = "bench-trace-phases")
+        && std::env::var("MIDNIGHT_BENCH_MAP_RETAINED_TRACE").as_deref() == Ok("1")
+    {
+        ctx.config.coset_policy()
+    } else {
+        CosetStoragePolicy::Heap
+    };
 
     let trashcans: Vec<Vec<trash::prover::Committed<F>>> = instance_values
         .iter()
         .zip(advice_values.iter())
         .map(
-            |(instance_values, advice_values)| -> Result<Vec<_>, Error> {
+            |(instance_values, advice_values)| -> Result<Vec<_>, ProveWithPolicyError> {
                 pk.vk
                     .cs
                     .trashcans
                     .iter()
                     .map(|trash| {
-                        trash.commit::<CS, _>(
+                        let committed = trash.commit::<CS, _>(
                             params,
                             domain,
                             trash_challenge,
@@ -211,7 +289,8 @@ where
                             instance_values,
                             &challenges,
                             transcript,
-                        )
+                        )?;
+                        Ok(committed.store(domain.k(), &retained_trace_policy)?)
                     })
                     .collect()
             },
@@ -220,30 +299,50 @@ where
     ctx.checkpoint("trace.trash")?;
 
     // Commit to the vanishing argument's random polynomial for blinding h(x_3)
-    let vanishing = vanishing::Argument::<F, CS>::commit(params, domain, rng, transcript)?;
+    let vanishing = vanishing::Argument::<F, CS>::commit(params, domain, rng, transcript)?
+        .store(domain.k(), &retained_trace_policy)?;
     ctx.checkpoint("trace.vanishing")?;
 
     // Obtain challenge for keeping all separate gates linearly independent
     let y: F = transcript.squeeze_challenge();
 
-    let (instance_polys, instance_values) =
-        instance.into_iter().map(|i| (i.instance_polys, i.instance_values)).unzip();
+    let instance_polys: Vec<_> = {
+        let _phase = ctx.span("trace.release_instance_values");
+        instance.into_iter().map(|instance| instance.instance_polys).collect()
+    };
+    let instance_polys = {
+        let _phase = ctx.span("trace.store_instance_coefficients");
+        instance_polys
+            .into_iter()
+            .map(|polys| {
+                polys
+                    .into_iter()
+                    .map(|poly| TraceColumn::store(poly, domain.k(), &retained_trace_policy))
+                    .collect::<std::io::Result<Vec<_>>>()
+            })
+            .collect::<std::io::Result<Vec<_>>>()?
+    };
 
-    let advice_polys = advice
-        .into_iter()
-        .map(|a| {
-            a.advice_polys
-                .into_iter()
-                .map(|p| domain.lagrange_to_coeff(p))
-                .collect::<Vec<_>>()
-        })
-        .collect::<Vec<_>>();
+    let advice_polys = {
+        let _span = ctx.span("trace.transform_advice");
+        advice
+            .into_iter()
+            .map(|columns| {
+                columns
+                    .into_iter()
+                    .map(|column| {
+                        let coefficients = domain.lagrange_to_coeff(column.into_owned());
+                        TraceColumn::store(coefficients, domain.k(), &advice_policy)
+                    })
+                    .collect::<std::io::Result<Vec<_>>>()
+            })
+            .collect::<std::io::Result<Vec<_>>>()?
+    };
     ctx.checkpoint("trace.coefficients")?;
 
     Ok(ProverTrace {
         advice_polys,
         instance_polys,
-        instance_values,
         vanishing,
         lookups,
         trashcans,
@@ -255,6 +354,30 @@ where
         trash_challenge,
         y,
     })
+}
+
+#[cfg(all(
+    unix,
+    feature = "bench-trace-phases",
+    feature = "disk-spill",
+    not(target_family = "wasm")
+))]
+fn advise_permutation_inputs<F, CS>(
+    pk: &ProvingKey<F, CS>,
+    advice_columns: &[Vec<TraceColumn<F, LagrangeCoeff>>],
+    advice: memmap2::Advice,
+) where
+    F: WithSmallOrderMulGroup<3>,
+    CS: PolynomialCommitmentScheme<F>,
+{
+    let fixed = pk.fixed_values_mmap.iter().map(|columns| columns.advise_reads(advice));
+    let permutation = std::iter::once(pk.permutation.advise_evaluation_reads(advice));
+    let trace = advice_columns.iter().flatten().map(|column| column.advise_reads(advice));
+    for result in fixed.chain(permutation).chain(trace) {
+        if let Err(error) = result {
+            tracing::debug!(%error, "permutation input read-ahead hint was declined");
+        }
+    }
 }
 
 /// This takes the computed trace of a set of witnesses and creates a proof
@@ -289,7 +412,11 @@ where
 
     let domain = pk.get_vk().get_domain();
 
-    let nu_poly = compute_nu_poly_with_policy(pk, &trace, &ctx.config.coset_policy())?;
+    let nu_poly = {
+        let _phase = ctx.span("finalise.quotient");
+        compute_nu_poly_with_policy(pk, &trace, &ctx.config.coset_policy(), ctx)?
+            .into_polynomial(ctx)
+    };
     ctx.checkpoint("finalise.nu")?;
 
     let ProverTrace {
@@ -303,7 +430,7 @@ where
     } = trace;
 
     // Construct the vanishing argument's h(X) commitments
-    let vanishing = vanishing.construct::<CS, T>(params, domain, nu_poly, transcript, rng)?;
+    let vanishing = vanishing.construct::<CS, T>(params, domain, nu_poly, transcript, rng, ctx)?;
     ctx.checkpoint("finalise.vanishing")?;
 
     let x: F = transcript.squeeze_challenge();
@@ -318,18 +445,27 @@ where
     )?;
     ctx.checkpoint("finalise.evaluations")?;
 
-    let vanishing = vanishing.evaluate(x, domain, transcript)?;
+    let vanishing = {
+        let _phase = ctx.span("finalise.evaluate_vanishing");
+        vanishing.evaluate(x, domain, transcript)?
+    };
 
     // Evaluate common permutation data
-    pk.permutation.evaluate(&pk.permutation_polys_views(), x, transcript)?;
+    {
+        let _phase = ctx.span("finalise.evaluate_permutation_key");
+        pk.permutation.evaluate(&pk.permutation_polys_views(), x, transcript)?;
+    }
 
     // Evaluate the permutations, if any, at omega^i x.
+    let permutation_eval = ctx.span("finalise.evaluate_permutations");
     let permutations: Vec<permutation::prover::Evaluated<F>> = permutations
         .into_iter()
         .map(|permutation| -> Result<_, _> { permutation.evaluate(pk, x, transcript) })
         .collect::<Result<Vec<_>, _>>()?;
+    drop(permutation_eval);
 
     // Evaluate the lookups, if any, at omega^i x.
+    let lookup_eval = ctx.span("finalise.evaluate_lookups");
     let lookups: Vec<Vec<lookup::prover::Evaluated<F>>> = lookups
         .into_iter()
         .map(|lookups| -> Result<Vec<_>, _> {
@@ -339,6 +475,7 @@ where
                 .collect::<Result<Vec<_>, _>>()
         })
         .collect::<Result<Vec<_>, _>>()?;
+    drop(lookup_eval);
 
     // Evaluate the trashcans, if any, at x.
     let trashcans: Vec<Vec<trash::prover::Evaluated<F>>> = trashcans
@@ -364,6 +501,7 @@ where
     );
     ctx.checkpoint("finalise.queries")?;
 
+    let _phase = ctx.span("finalise.multi_open");
     CS::multi_open(params, &queries, transcript).map_err(|_| Error::ConstraintSystemFailure)?;
     Ok(())
 }
@@ -409,7 +547,11 @@ where
         transcript,
         rng,
     )
-    .map_err(|error| match error {
+    .map_err(heap_proof_error)
+}
+
+pub(super) fn heap_proof_error(error: ProveWithPolicyError) -> Error {
+    match error {
         ProveWithPolicyError::Proof(error) => error,
         // The heap policy does not use fallible storage. Preserve the legacy
         // result type even if a future heap implementation adds an I/O path.
@@ -419,7 +561,7 @@ where
         ProveWithPolicyError::Cancelled { phase } => {
             Error::Synthesis(format!("unexpected legacy proof cancellation at {phase}"))
         }
-    })
+    }
 }
 
 /// Create a proof with an explicit, request-local coset storage choice.
@@ -592,6 +734,7 @@ pub(super) fn parse_advices<F, CS, ConcreteCircuit, T>(
     instances: &[&[&[F]]],
     transcript: &mut T,
     rng: &mut (impl RngCore + CryptoRng),
+    ctx: &ProverContext,
 ) -> Result<(Vec<AdviceSingle<F, LagrangeCoeff>>, Vec<F>), Error>
 where
     F: WithSmallOrderMulGroup<3> + Sampleable<T::Hash>,
@@ -617,9 +760,18 @@ where
     // from the verification key.
     let meta = &pk.vk.cs;
 
+    #[cfg(feature = "bench-trace-phases")]
+    let packed_advice = std::env::var("MIDNIGHT_BENCH_PACK_ADVICE").as_deref() == Ok("1");
+    #[cfg(not(feature = "bench-trace-phases"))]
+    let packed_advice = false;
+    let empty_advice = if packed_advice {
+        Polynomial::init(0)
+    } else {
+        domain.empty_lagrange()
+    };
     let mut advice = vec![
         AdviceSingle::<F, LagrangeCoeff> {
-            advice_polys: vec![domain.empty_lagrange(); meta.num_advice_columns],
+            advice_polys: vec![empty_advice; meta.num_advice_columns],
         };
         instances.len()
     ];
@@ -645,7 +797,25 @@ where
             let mut witness = WitnessCollection {
                 k: domain.k(),
                 current_phase,
-                advice: vec![domain.empty_lagrange_rational(); meta.num_advice_columns],
+                advice: if packed_advice {
+                    WitnessAdvice::Packed(
+                        (0..meta.num_advice_columns)
+                            .map(|column| PackedAdviceColumn {
+                                numerators: if column_indices.contains(&column) {
+                                    vec![F::ZERO; domain.n as usize]
+                                } else {
+                                    Vec::new()
+                                },
+                                denominators: None,
+                            })
+                            .collect(),
+                    )
+                } else {
+                    WitnessAdvice::Dense(vec![
+                        domain.empty_lagrange_rational();
+                        meta.num_advice_columns
+                    ])
+                },
                 unblinded_advice: HashSet::from_iter(meta.unblinded_advice_columns.clone()),
                 instances,
                 challenges: &challenges,
@@ -658,27 +828,36 @@ where
             };
 
             // Synthesize the circuit to obtain the witness and other information.
-            ConcreteCircuit::FloorPlanner::synthesize(
-                &mut witness,
-                circuit,
-                config.clone(),
-                meta.constants.clone(),
-            )?;
+            {
+                let _phase = ctx.span("trace.synthesize");
+                ConcreteCircuit::FloorPlanner::synthesize(
+                    &mut witness,
+                    circuit,
+                    config.clone(),
+                    meta.constants.clone(),
+                )?;
+            }
 
-            let mut advice_values = batch_invert_rational::<F>(
-                witness
-                    .advice
-                    .into_iter()
-                    .enumerate()
-                    .filter_map(|(column_index, advice)| {
-                        if column_indices.contains(&column_index) {
-                            Some(advice)
-                        } else {
-                            None
-                        }
-                    })
-                    .collect(),
-            );
+            let mut advice_values = {
+                let _span = ctx.span("trace.resolve_advice");
+                match witness.advice {
+                    WitnessAdvice::Dense(columns) => batch_invert_rational::<F>(
+                        columns
+                            .into_iter()
+                            .enumerate()
+                            .filter_map(|(column, values)| {
+                                column_indices.contains(&column).then_some(values)
+                            })
+                            .collect(),
+                    ),
+                    WitnessAdvice::Packed(columns) => columns
+                        .into_iter()
+                        .enumerate()
+                        .filter(|(column, _)| column_indices.contains(column))
+                        .map(|(_, values)| domain.lagrange_from_vec(values.resolve()))
+                        .collect(),
+                }
+            };
 
             for (column_index, advice_values) in column_indices.iter().zip(&mut advice_values) {
                 if !witness.unblinded_advice.contains(column_index) {
@@ -693,8 +872,10 @@ where
                 }
             }
 
-            let advice_commitments: Vec<_> =
-                advice_values.iter().map(|poly| CS::commit_lagrange(params, poly)).collect();
+            let advice_commitments: Vec<_> = {
+                let _phase = ctx.span("trace.advice_commitments");
+                advice_values.iter().map(|poly| CS::commit_lagrange(params, poly)).collect()
+            };
 
             for commitment in &advice_commitments {
                 transcript.write(commitment)?;
@@ -725,15 +906,18 @@ pub(super) fn compute_nu_poly<F: WithSmallOrderMulGroup<3>, CS: PolynomialCommit
     pk: &ProvingKey<F, CS>,
     trace: &ProverTrace<F>,
 ) -> Polynomial<F, ExtendedLagrangeCoeff> {
-    compute_nu_poly_with_policy(pk, trace, &CosetStoragePolicy::Heap)
+    let context = ProverContext::default();
+    compute_nu_poly_with_policy(pk, trace, &CosetStoragePolicy::Heap, &context)
         .expect("heap coset construction cannot fail")
+        .into_polynomial(&context)
 }
 
 fn compute_nu_poly_with_policy<F: WithSmallOrderMulGroup<3>, CS: PolynomialCommitmentScheme<F>>(
     pk: &ProvingKey<F, CS>,
     trace: &ProverTrace<F>,
     policy: &CosetStoragePolicy,
-) -> std::io::Result<Polynomial<F, ExtendedLagrangeCoeff>> {
+    context: &ProverContext,
+) -> std::io::Result<Numerator<F>> {
     let ProverTrace {
         advice_polys,
         instance_polys,
@@ -749,22 +933,18 @@ fn compute_nu_poly_with_policy<F: WithSmallOrderMulGroup<3>, CS: PolynomialCommi
         ..
     } = &trace;
     let k = pk.vk.domain.k();
+    let advice_transform = context.span("quotient.advice_cosets");
     let advice_cosets: Vec<Cosets<F>> = advice_polys
         .iter()
-        .map(|advice_polys| {
-            build_cosets(advice_polys, k, policy, |poly| {
-                pk.vk.get_domain().coeff_to_extended(poly.materialise())
-            })
-        })
+        .map(|advice_polys| build_domain_cosets(advice_polys, pk.vk.get_domain(), policy))
         .collect::<std::io::Result<_>>()?;
+    drop(advice_transform);
+    let instance_transform = context.span("quotient.instance_cosets");
     let instance_cosets: Vec<Cosets<F>> = instance_polys
         .iter()
-        .map(|instance_polys| {
-            build_cosets(instance_polys, k, policy, |poly| {
-                pk.vk.get_domain().coeff_to_extended(poly.materialise())
-            })
-        })
+        .map(|instance_polys| build_domain_cosets(instance_polys, pk.vk.get_domain(), policy))
         .collect::<std::io::Result<_>>()?;
+    drop(instance_transform);
 
     let advice_views: Vec<_> = advice_cosets.iter().map(Cosets::views).collect();
     let instance_views: Vec<_> = instance_cosets.iter().map(Cosets::views).collect();
@@ -773,19 +953,30 @@ fn compute_nu_poly_with_policy<F: WithSmallOrderMulGroup<3>, CS: PolynomialCommi
     // A mapped key defers these arrays; an explicit spill policy rebuilds
     // even a cached heap array so the evaluator uses file-backed storage.
     let built_fixed_cosets = if policy.should_spill_at(k) || pk.fixed_cosets.is_empty() {
+        let _phase = context.span("quotient.fixed_cosets");
         let fixed_polys = pk.fixed_polys_views();
-        Some(build_cosets(&fixed_polys, k, policy, |poly| {
-            pk.vk.domain.coeff_to_extended(poly.materialise())
-        })?)
+        Some(build_fixed_cosets(
+            &fixed_polys,
+            pk.vk.get_domain(),
+            policy,
+        )?)
     } else {
         None
     };
-    let built_permutation_cosets = if policy.should_spill_at(k) || pk.permutation.cosets.is_empty()
+    let defer_permutation_key = cfg!(feature = "bench-trace-phases")
+        && advice_polys.len() == 1
+        && policy.should_spill_at(k)
+        && std::env::var("MIDNIGHT_BENCH_DEFER_PERMUTATION_KEY_COSETS").as_deref() == Ok("1");
+    let built_permutation_cosets = if !defer_permutation_key
+        && (policy.should_spill_at(k) || pk.permutation.cosets.is_empty())
     {
+        let _phase = context.span("quotient.permutation_key_cosets");
         let permutation_polys = pk.permutation_polys_views();
-        Some(build_cosets(&permutation_polys, k, policy, |poly| {
-            pk.vk.domain.coeff_to_extended(poly.materialise())
-        })?)
+        Some(build_domain_cosets(
+            &permutation_polys,
+            pk.vk.get_domain(),
+            policy,
+        )?)
     } else {
         None
     };
@@ -794,16 +985,36 @@ fn compute_nu_poly_with_policy<F: WithSmallOrderMulGroup<3>, CS: PolynomialCommi
     } else {
         polynomial_views(&pk.fixed_cosets)
     };
-    let permutation_views = if let Some(cosets) = &built_permutation_cosets {
-        cosets.views()
+    let permutation_views;
+    let permutation_coefficients;
+    let permutation_key = if defer_permutation_key {
+        permutation_coefficients = pk.permutation_polys_views();
+        PermutationKeyCosets::Deferred {
+            coefficients: &permutation_coefficients,
+            storage: policy,
+        }
     } else {
-        polynomial_views(&pk.permutation.cosets)
+        permutation_views = if let Some(cosets) = &built_permutation_cosets {
+            cosets.views()
+        } else {
+            polynomial_views(&pk.permutation.cosets)
+        };
+        PermutationKeyCosets::Ready(&permutation_views)
     };
 
     // Evaluate the numerator polynomial nu(X) of the quotient polynomial
     // h(X) = nu(X) / (X^n-1): nu(X) is a random linear combination of all
     // independent identities
-    Ok(pk.ev.evaluate_numerator::<ExtendedLagrangeCoeff>(
+    let witness_coset_policy = &CosetStoragePolicy::Heap;
+    #[cfg(feature = "bench-trace-phases")]
+    let witness_coset_policy =
+        if std::env::var("MIDNIGHT_BENCH_WITNESS_COSET_MMAP").as_deref() == Ok("1") {
+            policy
+        } else {
+            witness_coset_policy
+        };
+    let [l0, l_last, l_active_row] = pk.lagrange_masks.views();
+    pk.ev.evaluate_numerator(
         &pk.vk.domain,
         &pk.vk.cs,
         &advice_refs,
@@ -818,18 +1029,20 @@ fn compute_nu_poly_with_policy<F: WithSmallOrderMulGroup<3>, CS: PolynomialCommi
         lookups,
         trashcans,
         permutations,
-        PolynomialView::new(&pk.l0.values),
-        PolynomialView::new(&pk.l_last.values),
-        PolynomialView::new(&pk.l_active_row.values),
-        &permutation_views,
-    ))
+        l0,
+        l_last,
+        l_active_row,
+        permutation_key,
+        witness_coset_policy,
+        context,
+    )
 }
 
 pub(super) fn write_evals_to_transcript<F, CS, T>(
     pk: &ProvingKey<F, CS>,
     nb_committed_instances: usize,
-    instance_polys: &[Vec<Polynomial<F, Coeff>>],
-    advice_polys: &[Vec<Polynomial<F, Coeff>>],
+    instance_polys: &[Vec<TraceColumn<F, Coeff>>],
+    advice_polys: &[Vec<TraceColumn<F, Coeff>>],
     x: F,
     transcript: &mut T,
 ) -> Result<(), Error>
@@ -859,7 +1072,7 @@ where
             .advice_queries
             .iter()
             .map(|&(column, at)| {
-                eval_polynomial(&advice[column.index()], domain.rotate_omega(x, at))
+                eval_polynomial(&advice[column.index()].view(), domain.rotate_omega(x, at))
             })
             .collect();
 
@@ -895,8 +1108,8 @@ pub(super) fn compute_queries<
 >(
     pk: &'a ProvingKey<F, CS>,
     nb_committed_instances: usize,
-    instance_polys: &'a [Vec<Polynomial<F, Coeff>>],
-    advice_polys: &'a [Vec<Polynomial<F, Coeff>>],
+    instance_polys: &'a [Vec<TraceColumn<F, Coeff>>],
+    advice_polys: &'a [Vec<TraceColumn<F, Coeff>>],
     permutations: &'a [permutation::prover::Evaluated<F>],
     lookups: &'a [Vec<lookup::prover::Evaluated<F>>],
     trashcans: &'a [Vec<trash::prover::Evaluated<F>>],
@@ -916,14 +1129,17 @@ pub(super) fn compute_queries<
             move |((((instance, advice), permutation), lookups), trash)| {
                 iter::empty()
                     .chain(pk.vk.cs.advice_queries.iter().map(move |&(column, at)| {
-                        ProverQuery::new(domain.rotate_omega(x, at), &advice[column.index()])
+                        ProverQuery::from_view(
+                            domain.rotate_omega(x, at),
+                            advice[column.index()].view(),
+                        )
                     }))
                     .chain(
                         pk.vk.cs.instance_queries.iter().filter_map(move |&(column, at)| {
                             if column.index() < nb_committed_instances {
-                                Some(ProverQuery::new(
+                                Some(ProverQuery::from_view(
                                     domain.rotate_omega(x, at),
-                                    &instance[column.index()],
+                                    instance[column.index()].view(),
                                 ))
                             } else {
                                 None
@@ -955,10 +1171,54 @@ pub(super) struct AdviceSingle<F: PrimeField, B: PolynomialRepresentation> {
     pub advice_polys: Vec<Polynomial<F, B>>,
 }
 
+/// Keep dense field elements for the common case and allocate denominator
+/// storage only in columns that actually receive a nontrivial rational.
+struct PackedAdviceColumn<F> {
+    numerators: Vec<F>,
+    denominators: Option<Vec<F>>,
+}
+
+impl<F: Field> PackedAdviceColumn<F> {
+    fn assign(&mut self, row: usize, value: Rational<F>) -> Result<(), Error> {
+        let rows = self.numerators.len();
+        *self.numerators.get_mut(row).ok_or(Error::BoundsFailure)? = value.numerator();
+        match value.denominator() {
+            Some(denominator) => {
+                self.denominators.get_or_insert_with(|| vec![F::ONE; rows])[row] = denominator;
+            }
+            None => {
+                if let Some(values) = self.denominators.as_mut() {
+                    values[row] = F::ONE;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn resolve(mut self) -> Vec<F> {
+        if let Some(mut denominators) = self.denominators {
+            for (numerators, chunk) in
+                self.numerators.chunks_mut(1 << 16).zip(denominators.chunks_mut(1 << 16))
+            {
+                chunk.iter_mut().batch_invert();
+                for (numerator, denominator) in numerators.iter_mut().zip(chunk) {
+                    *numerator *= *denominator;
+                }
+            }
+        }
+        self.numerators
+    }
+}
+
+enum WitnessAdvice<F> {
+    Dense(Vec<Polynomial<Rational<F>, LagrangeCoeff>>),
+    Packed(Vec<PackedAdviceColumn<F>>),
+}
+
 struct WitnessCollection<'a, F: Field> {
     k: u32,
     current_phase: sealed::Phase,
-    advice: Vec<Polynomial<Rational<F>, LagrangeCoeff>>,
+    advice: WitnessAdvice<F>,
     unblinded_advice: HashSet<usize>,
     challenges: &'a HashMap<usize, F>,
     instances: &'a [&'a [F]],
@@ -1031,13 +1291,19 @@ impl<F: Field> Assignment<F> for WitnessCollection<'_, F> {
             return Err(Error::not_enough_rows_available(self.k));
         }
 
-        *self
-            .advice
-            .get_mut(column.index())
-            .and_then(|v| v.get_mut(row))
-            .ok_or(Error::BoundsFailure)? = to().into_field().assign()?;
-
-        Ok(())
+        match &mut self.advice {
+            WitnessAdvice::Dense(columns) => {
+                *columns
+                    .get_mut(column.index())
+                    .and_then(|values| values.get_mut(row))
+                    .ok_or(Error::BoundsFailure)? = to().into_field().assign()?;
+                Ok(())
+            }
+            WitnessAdvice::Packed(columns) => columns
+                .get_mut(column.index())
+                .ok_or(Error::BoundsFailure)?
+                .assign(row, to().into_field().assign()?),
+        }
     }
 
     fn assign_fixed<V, VR, A, AR>(
@@ -1163,4 +1429,85 @@ fn test_create_proof() {
         OsRng,
     )
     .expect("proof generation should not fail");
+}
+
+/// Run one isolated prover operation over deterministic field elements.
+///
+/// The output digest is for comparing reference and bounded implementations.
+#[cfg(feature = "bench-trace-phases")]
+pub fn benchmark_memory_probe(k: u8, operation: &str, bounded: bool) -> Result<String, Error> {
+    use midnight_curves::Fq;
+
+    if !(1..=22).contains(&k) {
+        return Err(Error::Synthesis("unsupported memory probe size".into()));
+    }
+    let rows = 1usize << k;
+    let started = std::time::Instant::now();
+    let result = match operation {
+        "product" => {
+            let mut ratios =
+                (0..rows).map(|row| Fq::from(1 + (row % 101) as u64)).collect::<Vec<_>>();
+            eprintln!(
+                "midnight_profile {} begin micro.product",
+                started.elapsed().as_nanos()
+            );
+            let products = if bounded {
+                permutation::prefix_products_in_place(&mut ratios, Fq::ONE);
+                ratios
+            } else {
+                permutation::prefix_products(&ratios, Fq::ONE)
+            };
+            eprintln!(
+                "midnight_profile {} end micro.product",
+                started.elapsed().as_nanos()
+            );
+            products
+        }
+        "advice-trivial" | "advice-fractional" => {
+            let mixed = operation == "advice-fractional";
+            let witness = |row: usize| {
+                let numerator = Fq::from((row % 101) as u64);
+                if mixed && row % 1024 == 0 {
+                    Rational::Rational(numerator, Fq::from((row % 17) as u64))
+                } else {
+                    Rational::Trivial(numerator)
+                }
+            };
+            eprintln!(
+                "midnight_profile {} begin micro.advice",
+                started.elapsed().as_nanos()
+            );
+            let values = if bounded {
+                let mut column = PackedAdviceColumn {
+                    numerators: vec![Fq::ZERO; rows],
+                    denominators: None,
+                };
+                for row in 0..rows {
+                    column.assign(row, witness(row))?;
+                }
+                column.resolve()
+            } else {
+                let column = Polynomial {
+                    values: (0..rows).map(witness).collect(),
+                    _marker: std::marker::PhantomData,
+                };
+                batch_invert_rational(vec![column]).pop().unwrap().values
+            };
+            eprintln!(
+                "midnight_profile {} end micro.advice",
+                started.elapsed().as_nanos()
+            );
+            values
+        }
+        _ => {
+            return Err(Error::Synthesis(
+                "unsupported memory probe operation".into(),
+            ))
+        }
+    };
+    let mut digest = blake2b_simd::Params::new().hash_length(32).to_state();
+    for value in result {
+        digest.update(value.to_repr().as_ref());
+    }
+    Ok(digest.finalize().to_hex().to_string())
 }

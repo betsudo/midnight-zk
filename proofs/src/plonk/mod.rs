@@ -50,7 +50,7 @@ mod verifier;
 use std::{io, iter};
 
 pub use circuit::*;
-pub use context::{CancelToken, ProverContext};
+pub use context::{CancelToken, ProverContext, ProverPhase, ProverPhaseGuard, ProverProfiler};
 pub use cosets::CosetStoragePolicy;
 pub use error::*;
 pub(crate) use evaluation::Evaluator;
@@ -343,9 +343,7 @@ pub struct PinnedVerificationKey<'a, F: PrimeField, CS: PolynomialCommitmentSche
 #[derive(Clone, Debug)]
 pub struct ProvingKey<F: PrimeField, CS: PolynomialCommitmentScheme<F>> {
     pub(crate) vk: VerifyingKey<F, CS>,
-    pub(crate) l0: Polynomial<F, ExtendedLagrangeCoeff>,
-    pub(crate) l_last: Polynomial<F, ExtendedLagrangeCoeff>,
-    pub(crate) l_active_row: Polynomial<F, ExtendedLagrangeCoeff>,
+    lagrange_masks: LagrangeMasks<F>,
     pub(crate) fixed_values: Vec<Polynomial<F, LagrangeCoeff>>,
     pub(crate) fixed_polys: Vec<Polynomial<F, Coeff>>,
     pub(crate) fixed_cosets: Vec<Polynomial<F, ExtendedLagrangeCoeff>>,
@@ -355,6 +353,33 @@ pub struct ProvingKey<F: PrimeField, CS: PolynomialCommitmentScheme<F>> {
     fixed_values_mmap: Option<std::sync::Arc<mmap_pk::MmappedPolys<F, LagrangeCoeff>>>,
     #[cfg(all(feature = "disk-spill", not(target_family = "wasm")))]
     fixed_polys_mmap: Option<std::sync::Arc<mmap_pk::MmappedPolys<F, Coeff>>>,
+}
+
+#[derive(Clone, Debug)]
+enum LagrangeMasks<F: PrimeField> {
+    Heap([Polynomial<F, ExtendedLagrangeCoeff>; 3]),
+    #[cfg(all(
+        feature = "disk-spill",
+        not(target_family = "wasm"),
+        feature = "bench-trace-phases"
+    ))]
+    Mapped(std::sync::Arc<mmap_pk::MmappedPolys<F, ExtendedLagrangeCoeff>>),
+}
+
+impl<F: PrimeField> LagrangeMasks<F> {
+    fn views(&self) -> [PolynomialView<'_, F, ExtendedLagrangeCoeff>; 3] {
+        match self {
+            Self::Heap([l0, l_last, l_active]) => {
+                [l0, l_last, l_active].map(|poly| PolynomialView::new(&poly.values))
+            }
+            #[cfg(all(
+                feature = "disk-spill",
+                not(target_family = "wasm"),
+                feature = "bench-trace-phases"
+            ))]
+            Self::Mapped(masks) => masks.views().try_into().expect("three Lagrange masks"),
+        }
+    }
 }
 
 impl<F: PrimeField, CS: PolynomialCommitmentScheme<F>> ProvingKey<F, CS> {
@@ -375,7 +400,7 @@ impl<F: PrimeField, CS: PolynomialCommitmentScheme<F>> ProvingKey<F, CS> {
     }
 
     pub(crate) fn permutation_polys_views(&self) -> Vec<PolynomialView<'_, F, Coeff>> {
-        polynomial_views(&self.permutation.polys)
+        self.permutation.coefficient_views()
     }
 }
 
@@ -392,7 +417,7 @@ where
     pub fn bytes_length(&self, format: SerdeFormat) -> usize {
         self.vk.bytes_length(format)
             + polynomial_slice_byte_length(&self.fixed_values_views())
-            + polynomial_slice_byte_length(&self.permutation.permutations)
+            + polynomial_slice_byte_length(&self.permutation.evaluation_views())
     }
 }
 
@@ -459,7 +484,7 @@ where
             #[cfg(feature = "circuit-params")]
             params,
         )?;
-        let [l0, l_last, l_active_row] = compute_lagrange_polys(&vk, &vk.cs);
+        let masks = compute_lagrange_polys(&vk, &vk.cs);
         let fixed_values = read_polynomial_vec(reader, format)?;
         let fixed_polys: Vec<_> = fixed_values
             .iter()
@@ -483,9 +508,7 @@ where
         let ev = Evaluator::new(vk.cs());
         Ok(Self {
             vk,
-            l0,
-            l_last,
-            l_active_row,
+            lagrange_masks: LagrangeMasks::Heap(masks),
             fixed_values,
             fixed_polys,
             fixed_cosets,
@@ -511,6 +534,16 @@ where
     ) -> io::Result<Self> {
         #[cfg(all(feature = "disk-spill", not(target_family = "wasm")))]
         {
+            #[cfg(feature = "bench-trace-phases")]
+            if std::env::var("MIDNIGHT_BENCH_STREAM_KEY_DECODE").as_deref() == Ok("1") {
+                return Self::read_mapped_columns::<R, ConcreteCircuit>(
+                    reader,
+                    format,
+                    #[cfg(feature = "circuit-params")]
+                    params,
+                    spill_dir,
+                );
+            }
             let mut key = Self::read_inner::<R, ConcreteCircuit>(
                 reader,
                 format,
@@ -532,6 +565,65 @@ where
                 "mapped proving keys require native disk-spill support",
             ))
         }
+    }
+
+    #[cfg(all(
+        feature = "disk-spill",
+        not(target_family = "wasm"),
+        feature = "bench-trace-phases"
+    ))]
+    fn read_mapped_columns<R: io::Read, ConcreteCircuit: Circuit<F>>(
+        reader: &mut R,
+        format: SerdeFormat,
+        #[cfg(feature = "circuit-params")] params: ConcreteCircuit::Params,
+        spill_dir: Option<&std::path::Path>,
+    ) -> io::Result<Self> {
+        let vk = VerifyingKey::<F, CS>::read::<R, ConcreteCircuit>(
+            reader,
+            format,
+            #[cfg(feature = "circuit-params")]
+            params,
+        )?;
+        let (fixed_values, fixed_polys) = read_mapped_key_columns(
+            reader,
+            format,
+            &vk.domain,
+            vk.cs.num_fixed_columns,
+            spill_dir,
+        )?;
+        let permutation =
+            if std::env::var("MIDNIGHT_BENCH_MAP_PERMUTATION_KEY").as_deref() == Ok("1") {
+                permutation::ProvingKey::read_mapped(
+                    reader,
+                    format,
+                    &vk.domain,
+                    &vk.cs.permutation,
+                    spill_dir,
+                )?
+            } else {
+                permutation::ProvingKey::read(reader, format, &vk.domain, &vk.cs.permutation, true)?
+            };
+        let masks = compute_lagrange_polys(&vk, &vk.cs);
+        let lagrange_masks = if std::env::var("MIDNIGHT_BENCH_MAP_ROW_MASKS").as_deref() == Ok("1")
+        {
+            let mapped = mmap_pk::spill_iter_to_disk(spill_dir, masks, 3, vk.domain.extended_len())
+                .map_err(|error| io::Error::new(error.kind(), MappedKeyStorageFailure(error)))?;
+            LagrangeMasks::Mapped(std::sync::Arc::new(mapped))
+        } else {
+            LagrangeMasks::Heap(masks)
+        };
+        let ev = Evaluator::new(vk.cs());
+        Ok(Self {
+            vk,
+            lagrange_masks,
+            fixed_values: Vec::new(),
+            fixed_polys: Vec::new(),
+            fixed_cosets: Vec::new(),
+            permutation,
+            ev,
+            fixed_values_mmap: Some(std::sync::Arc::new(fixed_values)),
+            fixed_polys_mmap: Some(std::sync::Arc::new(fixed_polys)),
+        })
     }
 
     #[cfg(all(feature = "disk-spill", not(target_family = "wasm")))]
@@ -584,6 +676,57 @@ impl<F: PrimeField, CS: PolynomialCommitmentScheme<F>> VerifyingKey<F, CS> {
     pub fn get_domain(&self) -> &EvaluationDomain<F> {
         &self.domain
     }
+}
+
+#[cfg(all(
+    feature = "disk-spill",
+    not(target_family = "wasm"),
+    feature = "bench-trace-phases"
+))]
+fn read_mapped_key_columns<R, F>(
+    reader: &mut R,
+    format: SerdeFormat,
+    domain: &EvaluationDomain<F>,
+    expected_columns: usize,
+    spill_dir: Option<&std::path::Path>,
+) -> io::Result<(
+    mmap_pk::MmappedPolys<F, LagrangeCoeff>,
+    mmap_pk::MmappedPolys<F, Coeff>,
+)>
+where
+    R: io::Read,
+    F: WithSmallOrderMulGroup<3> + SerdeObject,
+{
+    let mut count = [0; 4];
+    reader.read_exact(&mut count)?;
+    let count = u32::from_be_bytes(count) as usize;
+    if count != expected_columns {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "wrong proving-key column count",
+        ));
+    }
+    let width = domain.n as usize;
+    let storage_error =
+        |error: io::Error| io::Error::new(error.kind(), MappedKeyStorageFailure(error));
+    let evaluations = mmap_pk::spill_try_iter_to_disk(
+        spill_dir,
+        (0..count).map(|_| Polynomial::<F, LagrangeCoeff>::read(reader, format)),
+        count,
+        width,
+        storage_error,
+    )?;
+    let coefficients = {
+        let views = evaluations.views();
+        mmap_pk::spill_iter_to_disk(
+            spill_dir,
+            views.iter().map(|column| domain.lagrange_to_coeff(column.materialise())),
+            count,
+            width,
+        )
+        .map_err(storage_error)?
+    };
+    Ok((evaluations, coefficients))
 }
 
 #[allow(clippy::too_many_arguments)]

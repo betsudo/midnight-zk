@@ -44,6 +44,59 @@ impl CancelToken {
     }
 }
 
+/// One event from the request-local prover profiler.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProverPhase {
+    /// The phase has started.
+    Begin(&'static str),
+    /// The phase has ended, including when a step returns an error.
+    End(&'static str),
+    /// The prover reached this phase boundary.
+    Checkpoint(&'static str),
+}
+
+/// Optional observer for phase names. No circuit or witness data is sent.
+#[derive(Clone)]
+pub struct ProverProfiler(Arc<dyn Fn(ProverPhase) + Send + Sync>);
+
+impl std::fmt::Debug for ProverProfiler {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str("ProverProfiler")
+    }
+}
+
+impl ProverProfiler {
+    /// Create an observer that can be shared by one request and its parameter loader.
+    pub fn new(observe: impl Fn(ProverPhase) + Send + Sync + 'static) -> Self {
+        Self(Arc::new(observe))
+    }
+
+    /// Enter a phase and end it when the returned guard is dropped.
+    pub fn span(&self, phase: &'static str) -> ProverPhaseGuard<'_> {
+        (self.0)(ProverPhase::Begin(phase));
+        ProverPhaseGuard {
+            profiler: Some(self),
+            phase,
+        }
+    }
+}
+
+/// A request phase whose end event is emitted on drop.
+#[must_use]
+#[derive(Debug)]
+pub struct ProverPhaseGuard<'a> {
+    profiler: Option<&'a ProverProfiler>,
+    phase: &'static str,
+}
+
+impl Drop for ProverPhaseGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(profiler) = self.profiler {
+            (profiler.0)(ProverPhase::End(self.phase));
+        }
+    }
+}
+
 /// Per-proof storage and cancellation controls. The default is the released
 /// heap behavior with no cancellation token.
 #[derive(Clone, Debug, Default)]
@@ -51,6 +104,7 @@ pub struct ProverContext {
     /// Storage policy for this request.
     pub config: ProverConfig,
     pub(crate) cancel: Option<CancelToken>,
+    profiler: Option<ProverProfiler>,
 }
 
 impl ProverContext {
@@ -59,6 +113,7 @@ impl ProverContext {
         Self {
             config: config.into(),
             cancel: None,
+            profiler: None,
         }
     }
 
@@ -68,12 +123,32 @@ impl ProverContext {
         self
     }
 
+    /// Profile only requests using this context.
+    pub fn with_profiler(mut self, profiler: ProverProfiler) -> Self {
+        self.profiler = Some(profiler);
+        self
+    }
+
+    /// Enter a phase when this request has profiling enabled.
+    pub fn span(&self, phase: &'static str) -> ProverPhaseGuard<'_> {
+        match &self.profiler {
+            Some(profiler) => profiler.span(phase),
+            None => ProverPhaseGuard {
+                profiler: None,
+                phase,
+            },
+        }
+    }
+
     /// Whether cancellation was requested for this proof.
     pub fn is_cancelled(&self) -> bool {
         self.cancel.as_ref().is_some_and(CancelToken::is_cancelled)
     }
 
     pub(crate) fn checkpoint(&self, phase: &'static str) -> Result<(), ProveWithPolicyError> {
+        if let Some(profiler) = &self.profiler {
+            (profiler.0)(ProverPhase::Checkpoint(phase));
+        }
         if self.is_cancelled() {
             return Err(ProveWithPolicyError::Cancelled { phase });
         }

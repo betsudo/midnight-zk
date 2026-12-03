@@ -22,7 +22,7 @@
 use std::{io, path::PathBuf};
 
 use crate::plonk::CosetStoragePolicy;
-pub use crate::plonk::{CancelToken, ProverContext};
+pub use crate::plonk::{CancelToken, ProverContext, ProverPhase, ProverPhaseGuard, ProverProfiler};
 
 /// Default minimum `k` for extended-coset spilling.
 pub const DEFAULT_COSET_SPILL_FLOOR_K: u32 = 18;

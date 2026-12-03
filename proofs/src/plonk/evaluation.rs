@@ -1,12 +1,143 @@
 use ff::{PrimeField, WithSmallOrderMulGroup};
 use group::ff::Field;
 
-use super::{ConstraintSystem, Expression};
+#[cfg(all(
+    feature = "bench-trace-phases",
+    feature = "disk-spill",
+    not(target_family = "wasm")
+))]
+use super::mmap_pk::MappedScratch;
+use super::{ConstraintSystem, Expression, ProverContext};
 use crate::{
-    plonk::{lookup, permutation, trash, Any},
-    poly::{EvaluationDomain, Polynomial, PolynomialRepresentation, PolynomialView, Rotation},
+    plonk::{
+        cosets::{build_domain_cosets, CosetStoragePolicy},
+        lookup, permutation, trash, Any,
+    },
+    poly::{
+        Coeff, EvaluationDomain, ExtendedLagrangeCoeff, Polynomial, PolynomialRepresentation,
+        PolynomialView, Rotation,
+    },
     utils::arithmetic::parallelize,
 };
+
+pub(super) enum PermutationKeyCosets<'a, F> {
+    Ready(&'a [PolynomialView<'a, F, ExtendedLagrangeCoeff>]),
+    Deferred {
+        coefficients: &'a [PolynomialView<'a, F, Coeff>],
+        storage: &'a CosetStoragePolicy,
+    },
+}
+
+pub(super) enum Numerator<F> {
+    Heap(Polynomial<F, ExtendedLagrangeCoeff>),
+    #[cfg(all(
+        feature = "bench-trace-phases",
+        feature = "disk-spill",
+        not(target_family = "wasm")
+    ))]
+    Mapped(MappedScratch<F>),
+}
+
+impl<F: WithSmallOrderMulGroup<3>> Numerator<F> {
+    fn zeroed(
+        domain: &EvaluationDomain<F>,
+        storage: &CosetStoragePolicy,
+        tiled: bool,
+    ) -> std::io::Result<Self> {
+        #[cfg(all(
+            feature = "bench-trace-phases",
+            feature = "disk-spill",
+            not(target_family = "wasm")
+        ))]
+        if let (Ok("1"), Some(dir)) = (
+            std::env::var("MIDNIGHT_BENCH_MAP_QUOTIENT_NUMERATOR").as_deref(),
+            storage.spill_dir_at(domain.k()),
+        ) {
+            let mut scratch = MappedScratch::new(dir, domain.extended_len(), F::ZERO)?;
+            #[cfg(unix)]
+            if tiled {
+                scratch.reclaim_written_window(0, domain.extended_len())?;
+            }
+            return Ok(Self::Mapped(scratch));
+        }
+        #[cfg(not(all(
+            feature = "bench-trace-phases",
+            feature = "disk-spill",
+            not(target_family = "wasm")
+        )))]
+        let _ = (storage, tiled);
+        Ok(Self::Heap(domain.empty_extended()))
+    }
+
+    fn values_mut(&mut self) -> &mut [F] {
+        match self {
+            Self::Heap(poly) => &mut poly.values,
+            #[cfg(all(
+                feature = "bench-trace-phases",
+                feature = "disk-spill",
+                not(target_family = "wasm")
+            ))]
+            Self::Mapped(mapped) => mapped.values_mut(),
+        }
+    }
+
+    fn accumulate(
+        &mut self,
+        tiled: bool,
+        operation: impl Fn(&mut [F], usize) + Send + Sync + Clone,
+    ) -> std::io::Result<()> {
+        #[cfg(all(
+            unix,
+            feature = "bench-trace-phases",
+            feature = "disk-spill",
+            not(target_family = "wasm")
+        ))]
+        if let Self::Mapped(mapped) = self {
+            if tiled {
+                let len = mapped.values_mut().len();
+                let tile_rows = 1 << 18;
+                for start in (0..len).step_by(tile_rows) {
+                    let end = (start + tile_rows).min(len);
+                    parallelize(&mut mapped.values_mut()[start..end], |values, offset| {
+                        operation(values, start + offset);
+                    });
+                    mapped.reclaim_written_window(start, end)?;
+                }
+                return Ok(());
+            }
+        }
+        let _ = tiled;
+        parallelize(self.values_mut(), operation);
+        Ok(())
+    }
+
+    pub(super) fn into_polynomial(
+        self,
+        context: &ProverContext,
+    ) -> Polynomial<F, ExtendedLagrangeCoeff> {
+        #[cfg(not(all(
+            feature = "bench-trace-phases",
+            feature = "disk-spill",
+            not(target_family = "wasm")
+        )))]
+        let _ = context;
+        match self {
+            Self::Heap(poly) => poly,
+            #[cfg(all(
+                feature = "bench-trace-phases",
+                feature = "disk-spill",
+                not(target_family = "wasm")
+            ))]
+            Self::Mapped(mut mapped) => {
+                let _phase = context.span("quotient.materialise_numerator");
+                Polynomial {
+                    values: mapped.values_mut().to_vec(),
+                    _marker: Default::default(),
+                }
+            }
+        }
+    }
+}
 
 /// Return the index in the polynomial of size `isize` after rotation `rot`.
 pub(crate) fn get_rotation_idx(idx: usize, rot: i32, rot_scale: i32, isize: i32) -> usize {
@@ -282,13 +413,13 @@ impl<F: WithSmallOrderMulGroup<3>> Evaluator<F> {
     /// Evaluate numerator polynomial `nu(X)` of the quotient polynomial
     /// `h(X) = nu(X) / (X^n-1)`
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn evaluate_numerator<B: PolynomialRepresentation>(
+    pub(super) fn evaluate_numerator(
         &self,
         domain: &EvaluationDomain<F>,
         cs: &ConstraintSystem<F>,
-        advice: &[&[PolynomialView<'_, F, B>]],
-        instance: &[&[PolynomialView<'_, F, B>]],
-        fixed: &[PolynomialView<'_, F, B>],
+        advice: &[&[PolynomialView<'_, F, ExtendedLagrangeCoeff>]],
+        instance: &[&[PolynomialView<'_, F, ExtendedLagrangeCoeff>]],
+        fixed: &[PolynomialView<'_, F, ExtendedLagrangeCoeff>],
         challenges: &[F],
         y: F,
         beta: F,
@@ -298,11 +429,14 @@ impl<F: WithSmallOrderMulGroup<3>> Evaluator<F> {
         lookups: &[Vec<lookup::prover::Committed<F>>],
         trashcans: &[Vec<trash::prover::Committed<F>>],
         permutations: &[permutation::prover::Committed<F>],
-        l0: PolynomialView<'_, F, B>,
-        l_last: PolynomialView<'_, F, B>,
-        l_active_row: PolynomialView<'_, F, B>,
-        permutation_pk_cosets: &[PolynomialView<'_, F, B>],
-    ) -> Polynomial<F, B> {
+        l0: PolynomialView<'_, F, ExtendedLagrangeCoeff>,
+        l_last: PolynomialView<'_, F, ExtendedLagrangeCoeff>,
+        l_active_row: PolynomialView<'_, F, ExtendedLagrangeCoeff>,
+        permutation_key: PermutationKeyCosets<'_, F>,
+        witness_coset_policy: &CosetStoragePolicy,
+        context: &ProverContext,
+    ) -> std::io::Result<Numerator<F>> {
+        type B = ExtendedLagrangeCoeff;
         let size = B::len(domain);
         let rot_scale = 1 << (B::k(domain) - domain.k());
         let omega = B::omega(domain);
@@ -311,10 +445,14 @@ impl<F: WithSmallOrderMulGroup<3>> Evaluator<F> {
 
         let p = &cs.permutation;
 
-        let mut values = B::empty(domain);
+        let tiled = cfg!(all(unix, feature = "bench-trace-phases"))
+            && std::env::var("MIDNIGHT_BENCH_TILE_QUOTIENT_NUMERATOR").as_deref() == Ok("1");
+        let mut numerator = {
+            let _phase = context.span("quotient.allocate_numerator");
+            Numerator::zeroed(domain, witness_coset_policy, tiled)?
+        };
 
         // Core expression evaluations
-        let num_threads = rayon::current_num_threads();
         for ((((advice, instance), lookups), trashcans), permutation) in advice
             .iter()
             .zip(instance.iter())
@@ -323,54 +461,68 @@ impl<F: WithSmallOrderMulGroup<3>> Evaluator<F> {
             .zip(permutations.iter())
         {
             // Custom gates
-            rayon::scope(|scope| {
-                let chunk_size = size.div_ceil(num_threads);
-                for (thread_idx, values) in values.chunks_mut(chunk_size).enumerate() {
-                    let start = thread_idx * chunk_size;
-                    scope.spawn(move |_| {
-                        let mut eval_data = self.custom_gates.instance();
-                        for (i, value) in values.iter_mut().enumerate() {
-                            let idx = start + i;
-                            *value = self.custom_gates.evaluate::<B>(
-                                &mut eval_data,
-                                fixed,
-                                advice,
-                                instance,
-                                challenges,
-                                &beta,
-                                &gamma,
-                                &theta,
-                                &trash_challenge,
-                                &y,
-                                value,
-                                idx,
-                                rot_scale,
-                                isize,
-                            );
-                        }
-                    });
+            let gates = context.span("quotient.custom_gates");
+            numerator.accumulate(tiled, |values, start| {
+                let mut eval_data = self.custom_gates.instance();
+                for (i, value) in values.iter_mut().enumerate() {
+                    let idx = start + i;
+                    *value = self.custom_gates.evaluate::<B>(
+                        &mut eval_data,
+                        fixed,
+                        advice,
+                        instance,
+                        challenges,
+                        &beta,
+                        &gamma,
+                        &theta,
+                        &trash_challenge,
+                        &y,
+                        value,
+                        idx,
+                        rot_scale,
+                        isize,
+                    );
                 }
-            });
+            })?;
+            drop(gates);
 
             // Permutations
             let sets = &permutation.sets;
             if !sets.is_empty() {
+                let built_permutation_key;
+                let deferred_views;
+                let permutation_pk_cosets = match &permutation_key {
+                    PermutationKeyCosets::Ready(views) => *views,
+                    PermutationKeyCosets::Deferred {
+                        coefficients,
+                        storage,
+                    } => {
+                        let _phase = context.span("quotient.permutation_key_cosets");
+                        built_permutation_key = build_domain_cosets(coefficients, domain, storage)?;
+                        deferred_views = built_permutation_key.views();
+                        deferred_views.as_slice()
+                    }
+                };
                 let blinding_factors = cs.blinding_factors();
                 let last_rotation = Rotation(-((blinding_factors + 1) as i32));
                 let chunk_len = cs.degree() - 2;
                 let delta_start = beta * &B::g_coset(domain);
 
-                let permutation_product_cosets: Vec<Polynomial<F, B>> = sets
-                    .iter()
-                    .map(|set| B::coeff_to_self(domain, set.permutation_product_poly.clone()))
-                    .collect();
+                let inputs: Vec<_> =
+                    sets.iter().map(|set| set.permutation_product_poly.view()).collect();
+                let storage = {
+                    let _phase = context.span("quotient.permutation_cosets");
+                    build_domain_cosets(&inputs, domain, witness_coset_policy)?
+                };
+                let permutation_product_cosets = storage.views();
 
                 let first_set_permutation_product_coset =
                     permutation_product_cosets.first().unwrap();
                 let last_set_permutation_product_coset = permutation_product_cosets.last().unwrap();
 
                 // Permutation constraints
-                parallelize(&mut values, |values, start| {
+                let _phase = context.span("quotient.permutation_constraints");
+                numerator.accumulate(tiled, |values, start| {
                     let mut beta_term = omega.pow_vartime([start as u64, 0, 0, 0]);
                     for (i, value) in values.iter_mut().enumerate() {
                         let idx = start + i;
@@ -437,7 +589,7 @@ impl<F: WithSmallOrderMulGroup<3>> Evaluator<F> {
                         }
                         beta_term *= &omega;
                     }
-                });
+                })?;
             }
 
             // Lookups
@@ -445,14 +597,23 @@ impl<F: WithSmallOrderMulGroup<3>> Evaluator<F> {
                 // Polynomials required for this lookup.
                 // Calculated here so these only have to be kept in memory for the short time
                 // they are actually needed.
-                let product_coset = B::coeff_to_self(domain, lookup.product_poly.clone());
-                let permuted_input_coset =
-                    B::coeff_to_self(domain, lookup.permuted_input_poly.clone());
-                let permuted_table_coset =
-                    B::coeff_to_self(domain, lookup.permuted_table_poly.clone());
+                let inputs = [
+                    lookup.product_poly.view(),
+                    lookup.permuted_input_poly.view(),
+                    lookup.permuted_table_poly.view(),
+                ];
+                let storage = {
+                    let _phase = context.span("quotient.lookup_cosets");
+                    build_domain_cosets(&inputs, domain, witness_coset_policy)?
+                };
+                let views = storage.views();
+                let product_coset = &views[0];
+                let permuted_input_coset = &views[1];
+                let permuted_table_coset = &views[2];
 
                 // Lookup constraints
-                parallelize(&mut values, |values, start| {
+                let _phase = context.span("quotient.lookup_constraints");
+                numerator.accumulate(tiled, |values, start| {
                     let lookup_evaluator = &self.lookups[n];
                     let mut eval_data = lookup_evaluator.instance();
                     for (i, value) in values.iter_mut().enumerate() {
@@ -510,7 +671,7 @@ impl<F: WithSmallOrderMulGroup<3>> Evaluator<F> {
                                 * (permuted_input_coset[idx] - permuted_input_coset[r_prev])
                                 * l_active_row[idx]);
                     }
-                });
+                })?;
             }
 
             // Trashcans
@@ -518,10 +679,17 @@ impl<F: WithSmallOrderMulGroup<3>> Evaluator<F> {
                 // Polynomials required for this trash argument.
                 // Calculated here so these only have to be kept in memory for the short time
                 // they are actually needed.
-                let trash_poly = B::coeff_to_self(domain, trash.trash_poly.clone());
+                let input = [trash.trash_poly.view()];
+                let storage = {
+                    let _phase = context.span("quotient.trash_cosets");
+                    build_domain_cosets(&input, domain, witness_coset_policy)?
+                };
+                let views = storage.views();
+                let trash_poly = &views[0];
 
                 // Trash argument constraints.
-                parallelize(&mut values, |values, start| {
+                let _phase = context.span("quotient.trash_constraints");
+                numerator.accumulate(tiled, |values, start| {
                     let trash_evaluator = &self.trashcans[n];
                     let argument = &cs.trashcans[n];
                     let mut eval_data = trash_evaluator.instance();
@@ -553,10 +721,10 @@ impl<F: WithSmallOrderMulGroup<3>> Evaluator<F> {
                         // compressed_expressions - (1 - q) * trash
                         *value = *value * y + (compressed_expression - (one - q) * trash_poly[idx]);
                     }
-                });
+                })?;
             }
         }
-        values
+        Ok(numerator)
     }
 }
 
