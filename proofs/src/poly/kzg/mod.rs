@@ -11,6 +11,9 @@ use std::marker::PhantomData;
 
 use midnight_curves::pairing::Engine;
 
+#[cfg(all(feature = "native-memory", not(target_family = "wasm")))]
+pub mod authenticated_srs;
+
 /// Storage backing for SRS bases (owned `Vec` vs mmap view).
 pub(crate) mod bases;
 /// Multiscalar multiplication engines
@@ -19,7 +22,7 @@ pub mod msm;
 pub mod params;
 mod utils;
 
-use std::{fmt::Debug, hash::Hash};
+use std::{fmt::Debug, hash::Hash, io};
 
 use ff::Field;
 use group::Group;
@@ -30,25 +33,45 @@ use rand_core::OsRng;
 use crate::utils::arithmetic::{truncate, truncated_powers};
 use crate::{
     poly::{
-        commitment::{Params, PolynomialCommitmentScheme},
+        Coeff, Error, LagrangeCoeff, Polynomial, ProverQuery,
+        commitment::{MultiOpenError, Params, PolynomialCommitmentScheme},
         kzg::{
-            msm::{msm_specific, DualMSM, MSMKZG},
+            msm::{DualMSM, MSMKZG, msm_specific},
             params::{ParamsKZG, ParamsVerifierKZG},
             utils::construct_intermediate_sets,
         },
         polynomial_inner_product,
         query::{CommitmentLabel, VerifierQuery},
-        Coeff, Error, LagrangeCoeff, Polynomial, ProverQuery,
     },
     transcript::{Hashable, Sampleable, Transcript},
     utils::{
         arithmetic::{
-            eval_polynomial, evals_inner_product, inner_product, lagrange_interpolate,
-            msm_inner_product, powers, CurveAffine, CurveExt, MSM,
+            CurveAffine, CurveExt, MSM, eval_polynomial, evals_inner_product, inner_product,
+            lagrange_interpolate, msm_inner_product, powers,
         },
         helpers::ProcessedSerdeObject,
     },
 };
+
+fn commit_with_basis<C: CurveAffine>(
+    scalars: &[C::Scalar],
+    basis: &bases::BasesStorage<C::Curve>,
+) -> io::Result<C::Curve> {
+    assert!(basis.len() >= scalars.len());
+    #[cfg(all(feature = "native-memory", not(target_family = "wasm")))]
+    if let bases::BasesStorage::Authenticated(basis) = basis {
+        // Match the existing benchmark CPU MSM limit.
+        let mut points = vec![C::Curve::identity(); scalars.len().min(1 << 16)];
+        let mut result = C::Curve::identity();
+        if !scalars.is_empty() {
+            basis.read_slices(&mut points, scalars.len(), |start, points| {
+                result += msm_specific::<C>(&scalars[start..start + points.len()], points);
+            })?;
+        }
+        return Ok(result);
+    }
+    Ok(msm_specific::<C>(scalars, &basis[..scalars.len()]))
+}
 
 #[derive(Clone, Debug)]
 /// KZG verifier
@@ -78,27 +101,28 @@ where
         params: &Self::Parameters,
         polynomial: &Polynomial<E::Fr, Coeff>,
     ) -> Self::Commitment {
-        let size = polynomial.values.len();
-        assert!(params.g.len() >= size);
-        msm_specific::<E::G1Affine>(&polynomial.values, &params.g[..size])
+        Self::try_commit(params, polynomial).expect("KZG commitment storage")
     }
 
     fn commit_lagrange(
         params: &Self::Parameters,
         poly: &Polynomial<E::Fr, LagrangeCoeff>,
     ) -> E::G1 {
-        let size = poly.values.len();
+        Self::try_commit_lagrange(params, poly).expect("KZG Lagrange commitment storage")
+    }
 
-        // `g_lagrange_slice()` lazy-inits the Lagrange basis if it was
-        // never loaded or was released via `drop_lazy_bases`. The hot
-        // path (already-cached) is a single non-blocking load.
-        let g_lagrange = params.g_lagrange_slice();
-        assert!(g_lagrange.len() >= size);
+    fn try_commit(
+        params: &Self::Parameters,
+        polynomial: &Polynomial<E::Fr, Coeff>,
+    ) -> io::Result<Self::Commitment> {
+        commit_with_basis::<E::G1Affine>(&polynomial.values, &params.g)
+    }
 
-        // `poly.values` is upstream's name for the scalars; `g_lagrange` is
-        // the lazily-loaded basis this patch introduces. The patch's own
-        // `scalars` binding does not exist at this base.
-        msm_specific::<E::G1Affine>(&poly.values, &g_lagrange[0..size])
+    fn try_commit_lagrange(
+        params: &Self::Parameters,
+        poly: &Polynomial<E::Fr, LagrangeCoeff>,
+    ) -> io::Result<Self::Commitment> {
+        commit_with_basis::<E::G1Affine>(&poly.values, params.lagrange_basis())
     }
 
     fn multi_open<T: Transcript>(
@@ -106,6 +130,21 @@ where
         prover_query: &[ProverQuery<E::Fr>],
         transcript: &mut T,
     ) -> Result<(), Error>
+    where
+        E::Fr: Sampleable<T::Hash> + Hash + Ord + Hashable<T::Hash>,
+        E::G1: Hashable<T::Hash>,
+    {
+        Self::try_multi_open(params, prover_query, transcript).map_err(|error| match error {
+            MultiOpenError::Proof(error) => error,
+            MultiOpenError::Storage(_) => Error::OpeningError,
+        })
+    }
+
+    fn try_multi_open<T: Transcript>(
+        params: &Self::Parameters,
+        prover_query: &[ProverQuery<E::Fr>],
+        transcript: &mut T,
+    ) -> Result<(), MultiOpenError>
     where
         E::Fr: Sampleable<T::Hash> + Hash + Ord + Hashable<T::Hash>,
         E::G1: Hashable<T::Hash>,
@@ -164,7 +203,7 @@ where
             accumulate_opening_quotient(&mut f_poly.values, &q_poly.values, points, weight);
         }
 
-        let f_com = Self::commit(params, &f_poly);
+        let f_com = Self::try_commit(params, &f_poly)?;
         transcript.write(&f_com).map_err(|_| Error::OpeningError)?;
 
         let x3: E::Fr = transcript.squeeze_challenge();
@@ -199,9 +238,9 @@ where
         // Subtracting the evaluation changes only the discarded remainder of
         // division by (X - x3). Reuse the owned polynomial for the witness.
         divide_opening_polynomial(&mut final_poly.values, x3);
-        let pi = Self::commit(params, &final_poly);
+        let pi = Self::try_commit(params, &final_poly)?;
 
-        transcript.write(&pi).map_err(|_| Error::OpeningError)
+        transcript.write(&pi).map_err(|_| MultiOpenError::Proof(Error::OpeningError))
     }
 
     fn multi_prepare<'com, T: Transcript>(
@@ -373,7 +412,7 @@ mod tests {
     use blake2b_simd::State as Blake2bState;
     use ff::{Field, WithSmallOrderMulGroup};
     use midnight_curves::{
-        pairing::MultiMillerLoop, serde::SerdeObject, CurveAffine, CurveExt, Fq,
+        CurveAffine, CurveExt, Fq, pairing::MultiMillerLoop, serde::SerdeObject,
     };
     use rand_chacha::ChaCha20Rng;
     use rand_core::SeedableRng;
@@ -382,13 +421,13 @@ mod tests {
     use super::{accumulate_opening_quotient, divide_opening_polynomial};
     use crate::{
         poly::{
+            CommitmentLabel, EvaluationDomain,
             commitment::{Guard, PolynomialCommitmentScheme},
             kzg::{
-                params::{ParamsKZG, ParamsVerifierKZG},
                 KZGCommitmentScheme,
+                params::{ParamsKZG, ParamsVerifierKZG},
             },
             query::{ProverQuery, VerifierQuery},
-            CommitmentLabel, EvaluationDomain,
         },
         transcript::{CircuitTranscript, Hashable, Sampleable, Transcript},
         utils::arithmetic::{eval_polynomial, kate_division},
@@ -567,7 +606,8 @@ mod tests {
     }
 }
 
-/// Add a weighted opening quotient while retaining its input for transcript evaluation.
+/// Add a weighted opening quotient while retaining its input for transcript
+/// evaluation.
 fn accumulate_opening_quotient<F: Field>(
     output: &mut [F],
     polynomial: &[F],

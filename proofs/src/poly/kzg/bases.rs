@@ -71,6 +71,69 @@ use std::sync::Arc;
 
 #[cfg(all(feature = "mmap", not(target_family = "wasm")))]
 use memmap2::Mmap;
+#[cfg(all(feature = "native-memory", not(target_family = "wasm")))]
+use {
+    super::authenticated_srs::AuthenticatedSrsReader,
+    std::{
+        io::{self, Read, Seek, SeekFrom},
+        sync::Mutex,
+    },
+};
+
+#[cfg(all(feature = "native-memory", not(target_family = "wasm")))]
+pub(crate) struct AuthenticatedBasis<C> {
+    reader: Arc<Mutex<AuthenticatedSrsReader>>,
+    offset: usize,
+    len: usize,
+    read_points: fn(&mut AuthenticatedSrsReader, &mut [C]) -> io::Result<()>,
+}
+
+#[cfg(all(feature = "native-memory", not(target_family = "wasm")))]
+impl<C> Clone for AuthenticatedBasis<C> {
+    fn clone(&self) -> Self {
+        Self {
+            reader: Arc::clone(&self.reader),
+            offset: self.offset,
+            len: self.len,
+            read_points: self.read_points,
+        }
+    }
+}
+
+#[cfg(all(feature = "native-memory", not(target_family = "wasm")))]
+impl<C> AuthenticatedBasis<C> {
+    pub(crate) fn read_slices(
+        &self,
+        output: &mut [C],
+        count: usize,
+        mut use_points: impl FnMut(usize, &[C]),
+    ) -> io::Result<()> {
+        let mut reader = self.reader.lock().map_err(|_| io::Error::other("SRS reader poisoned"))?;
+        reader.seek(SeekFrom::Start(self.offset as u64))?;
+        for start in (0..count).step_by(output.len()) {
+            let len = (count - start).min(output.len());
+            let chunk = &mut output[..len];
+            (self.read_points)(&mut reader, chunk)?;
+            use_points(start, chunk);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(all(feature = "native-memory", not(target_family = "wasm")))]
+#[allow(unsafe_code)]
+fn read_points<C: PlainBytes>(
+    reader: &mut AuthenticatedSrsReader,
+    output: &mut [C],
+) -> io::Result<()> {
+    // SAFETY: PlainBytes guarantees an initialized representation without
+    // padding, and every bit pattern is a valid C. The mutable borrow stays
+    // local and no point is handed to arithmetic before read_exact succeeds.
+    let bytes = unsafe {
+        std::slice::from_raw_parts_mut(output.as_mut_ptr().cast(), std::mem::size_of_val(output))
+    };
+    reader.read_exact(bytes)
+}
 
 /// Types this crate is willing to read and write as plain bytes.
 ///
@@ -155,6 +218,8 @@ pub(crate) enum BasesStorage<C: 'static> {
     /// Heap-allocated. The default for `unsafe_setup`, the eager
     /// `read_custom`, and any `g_to_lagrange` recompute.
     Owned(Vec<C>),
+    #[cfg(all(feature = "native-memory", not(target_family = "wasm")))]
+    Authenticated(AuthenticatedBasis<C>),
     #[cfg(all(feature = "mmap", not(target_family = "wasm")))]
     /// Slice view into a memory-mapped file. The `Arc<Mmap>` keeps
     /// the mapping alive for the lifetime of this value.
@@ -184,6 +249,42 @@ impl<C: 'static> BasesStorage<C> {
     /// Construct from an owned Vec — the common case.
     pub(crate) fn owned(v: Vec<C>) -> Self {
         BasesStorage::Owned(v)
+    }
+
+    #[cfg(all(feature = "native-memory", not(target_family = "wasm")))]
+    pub(crate) fn authenticated(
+        reader: Arc<Mutex<AuthenticatedSrsReader>>,
+        offset: usize,
+        len: usize,
+    ) -> Self
+    where
+        C: PlainBytes,
+    {
+        Self::Authenticated(AuthenticatedBasis {
+            reader,
+            offset,
+            len,
+            read_points: read_points::<C>,
+        })
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        #[cfg(all(feature = "native-memory", not(target_family = "wasm")))]
+        if let Self::Authenticated(basis) = self {
+            return basis.len;
+        }
+        self.deref().len()
+    }
+
+    pub(crate) fn is_authenticated(&self) -> bool {
+        #[cfg(all(feature = "native-memory", not(target_family = "wasm")))]
+        {
+            matches!(self, Self::Authenticated(_))
+        }
+        #[cfg(not(all(feature = "native-memory", not(target_family = "wasm"))))]
+        {
+            false
+        }
     }
 
     /// Construct from a slice view into a memory-mapped file.
@@ -238,6 +339,8 @@ impl<C: 'static> BasesStorage<C> {
     {
         match self {
             BasesStorage::Owned(v) => v.truncate(n),
+            #[cfg(all(feature = "native-memory", not(target_family = "wasm")))]
+            BasesStorage::Authenticated(_) => panic!("authenticated SRS domains are fixed"),
             #[cfg(all(feature = "mmap", not(target_family = "wasm")))]
             BasesStorage::Mapped { .. } => {
                 let copy: Vec<C> = self.deref()[..n].to_vec();
@@ -252,6 +355,8 @@ impl<C: 'static> Deref for BasesStorage<C> {
     fn deref(&self) -> &[C] {
         match self {
             BasesStorage::Owned(v) => v.as_slice(),
+            #[cfg(all(feature = "native-memory", not(target_family = "wasm")))]
+            BasesStorage::Authenticated(_) => panic!("authenticated SRS requires fallible reads"),
             // SAFETY: documented invariants in `mapped()` plus
             // `_mmap` keeps the region alive for our lifetime.
             #[cfg(all(feature = "mmap", not(target_family = "wasm")))]
@@ -267,6 +372,8 @@ impl<C: Clone + 'static> Clone for BasesStorage<C> {
     fn clone(&self) -> Self {
         match self {
             BasesStorage::Owned(v) => BasesStorage::Owned(v.clone()),
+            #[cfg(all(feature = "native-memory", not(target_family = "wasm")))]
+            BasesStorage::Authenticated(basis) => BasesStorage::Authenticated(basis.clone()),
             // Cloning a Mapped is a refcount bump on the Arc plus
             // pointer copy — same backing region, no allocation.
             #[cfg(all(feature = "mmap", not(target_family = "wasm")))]
@@ -283,12 +390,14 @@ impl<C: std::fmt::Debug + 'static> std::fmt::Debug for BasesStorage<C> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let kind = match self {
             BasesStorage::Owned(_) => "Owned",
+            #[cfg(all(feature = "native-memory", not(target_family = "wasm")))]
+            BasesStorage::Authenticated(_) => "Authenticated",
             #[cfg(all(feature = "mmap", not(target_family = "wasm")))]
             BasesStorage::Mapped { .. } => "Mapped",
         };
         f.debug_struct("BasesStorage")
             .field("kind", &kind)
-            .field("len", &self.deref().len())
+            .field("len", &self.len())
             .finish()
     }
 }
@@ -297,6 +406,16 @@ impl<C: PartialEq + 'static> PartialEq for BasesStorage<C> {
     fn eq(&self, other: &Self) -> bool {
         // Compare via slice equality — backing storage doesn't
         // matter for value equality.
+        #[cfg(all(feature = "native-memory", not(target_family = "wasm")))]
+        match (self, other) {
+            (Self::Authenticated(left), Self::Authenticated(right)) => {
+                return Arc::ptr_eq(&left.reader, &right.reader)
+                    && left.offset == right.offset
+                    && left.len == right.len;
+            }
+            (Self::Authenticated(_), _) | (_, Self::Authenticated(_)) => return false,
+            _ => {}
+        }
         self.deref() == other.deref()
     }
 }

@@ -8,6 +8,7 @@ use rand_core::{CryptoRng, RngCore};
 
 use crate::{
     plonk::{
+        CosetStoragePolicy, Error, ProvingKey,
         circuit::Circuit,
         cosets::TraceColumn,
         lookup, permutation,
@@ -16,7 +17,7 @@ use crate::{
             write_evals_to_transcript,
         },
         traces::ProverTrace,
-        trash, vanishing, CosetStoragePolicy, Error, ProvingKey,
+        trash, vanishing,
     },
     poly::{commitment::PolynomialCommitmentScheme, polynomial_views},
     transcript::{Hashable, Sampleable, Transcript},
@@ -104,7 +105,8 @@ where
                 criterion::BatchSize::SmallInput,
             )
         });
-        compute_instances(params, pk, instances, nb_committed_instances, transcript)?
+        compute_instances(params, pk, instances, nb_committed_instances, transcript)
+            .map_err(heap_proof_error)?
     };
 
     let (advice, challenges) = {
@@ -120,7 +122,8 @@ where
                 criterion::BatchSize::LargeInput,
             )
         });
-        parse_advices(params, pk, circuits, instances, transcript, rng, &context)?
+        parse_advices(params, pk, circuits, instances, transcript, rng, &context)
+            .map_err(heap_proof_error)?
     };
 
     // Sample theta challenge for keeping lookup columns linearly independent
@@ -144,18 +147,20 @@ where
                                 .lookups
                                 .iter()
                                 .map(|lookup| {
-                                    lookup.commit_permuted(
-                                        pk,
-                                        params,
-                                        domain,
-                                        theta,
-                                        &advice_values,
-                                        &fixed_values,
-                                        &instance_values,
-                                        &challenges,
-                                        rng,
-                                        &mut t,
-                                    )
+                                    lookup
+                                        .commit_permuted(
+                                            pk,
+                                            params,
+                                            domain,
+                                            theta,
+                                            &advice_values,
+                                            &fixed_values,
+                                            &instance_values,
+                                            &challenges,
+                                            rng,
+                                            &mut t,
+                                        )
+                                        .map_err(heap_proof_error)
                                 })
                                 .collect()
                         })
@@ -177,18 +182,20 @@ where
                     .lookups
                     .iter()
                     .map(|lookup| {
-                        lookup.commit_permuted(
-                            pk,
-                            params,
-                            domain,
-                            theta,
-                            &advice_values,
-                            &fixed_values,
-                            &instance_values,
-                            &challenges,
-                            rng,
-                            transcript,
-                        )
+                        lookup
+                            .commit_permuted(
+                                pk,
+                                params,
+                                domain,
+                                theta,
+                                &advice_values,
+                                &fixed_values,
+                                &instance_values,
+                                &challenges,
+                                rng,
+                                transcript,
+                            )
+                            .map_err(heap_proof_error)
                     })
                     .collect()
             })
@@ -275,7 +282,9 @@ where
                             lookups
                                 .into_iter()
                                 .map(|lookup| {
-                                    lookup.commit_product(pk, params, beta, gamma, rng, &mut t)
+                                    lookup
+                                        .commit_product(pk, params, beta, gamma, rng, &mut t)
+                                        .map_err(heap_proof_error)
                                 })
                                 .collect::<Result<Vec<_>, _>>()
                         })
@@ -290,7 +299,11 @@ where
                 // Construct and commit to products for each lookup
                 lookups
                     .into_iter()
-                    .map(|lookup| lookup.commit_product(pk, params, beta, gamma, rng, transcript))
+                    .map(|lookup| {
+                        lookup
+                            .commit_product(pk, params, beta, gamma, rng, transcript)
+                            .map_err(heap_proof_error)
+                    })
                     .collect::<Result<Vec<_>, _>>()
             })
             .collect::<Result<Vec<_>, _>>()?
@@ -316,16 +329,18 @@ where
                                 .trashcans
                                 .iter()
                                 .map(|trash| {
-                                    trash.commit::<CS, _>(
-                                        params,
-                                        domain,
-                                        trash_challenge,
-                                        &advice_values,
-                                        &fixed_values,
-                                        &instance_values,
-                                        &challenges,
-                                        &mut t,
-                                    )
+                                    trash
+                                        .commit::<CS, _>(
+                                            params,
+                                            domain,
+                                            trash_challenge,
+                                            &advice_values,
+                                            &fixed_values,
+                                            &instance_values,
+                                            &challenges,
+                                            &mut t,
+                                        )
+                                        .map_err(heap_proof_error)
                                 })
                                 .collect()
                         })
@@ -346,16 +361,18 @@ where
                     .trashcans
                     .iter()
                     .map(|trash| {
-                        trash.commit::<CS, _>(
-                            params,
-                            domain,
-                            trash_challenge,
-                            &advice_values,
-                            &fixed_values,
-                            &instance_values,
-                            &challenges,
-                            transcript,
-                        )
+                        trash
+                            .commit::<CS, _>(
+                                params,
+                                domain,
+                                trash_challenge,
+                                &advice_values,
+                                &fixed_values,
+                                &instance_values,
+                                &challenges,
+                                transcript,
+                            )
+                            .map_err(heap_proof_error)
                     })
                     .collect()
             })
@@ -372,7 +389,8 @@ where
             criterion::BatchSize::SmallInput,
         )
     });
-    let vanishing = vanishing::Argument::<F, CS>::commit(params, domain, rng, transcript)?;
+    let vanishing = vanishing::Argument::<F, CS>::commit(params, domain, rng, transcript)
+        .map_err(heap_proof_error)?;
 
     // Obtain challenge for keeping all separate gates linearly independent
     let y: F = transcript.squeeze_challenge();

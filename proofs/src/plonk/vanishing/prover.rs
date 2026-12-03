@@ -7,10 +7,10 @@ use rayon::current_num_threads;
 
 use super::Argument;
 use crate::{
-    plonk::{cosets::TraceColumn, CosetStoragePolicy, Error, ProveWithPolicyError, ProverContext},
+    plonk::{CosetStoragePolicy, Error, ProveWithPolicyError, ProverContext, cosets::TraceColumn},
     poly::{
-        commitment::PolynomialCommitmentScheme, Coeff, EvaluationDomain, ExtendedLagrangeCoeff,
-        Polynomial, ProverQuery,
+        Coeff, EvaluationDomain, ExtendedLagrangeCoeff, Polynomial, ProverQuery,
+        commitment::PolynomialCommitmentScheme,
     },
     transcript::{Hashable, Transcript},
     utils::arithmetic::{eval_polynomial, parallelize},
@@ -39,7 +39,7 @@ impl<F: WithSmallOrderMulGroup<3>, CS: PolynomialCommitmentScheme<F>> Argument<F
         domain: &EvaluationDomain<F>,
         rng: &mut (impl RngCore + CryptoRng),
         transcript: &mut T,
-    ) -> Result<Committed<F>, Error>
+    ) -> Result<Committed<F>, ProveWithPolicyError>
     where
         CS::Commitment: Hashable<T::Hash>,
         F: Hashable<T::Hash>,
@@ -75,8 +75,8 @@ impl<F: WithSmallOrderMulGroup<3>, CS: PolynomialCommitmentScheme<F>> Argument<F
         let random_poly: Polynomial<F, Coeff> = domain.coeff_from_vec(rand_vec);
 
         // Commit
-        let c = CS::commit(params, &random_poly);
-        transcript.write(&c)?;
+        let c = CS::try_commit(params, &random_poly)?;
+        transcript.write(&c).map_err(Error::from)?;
 
         Ok(Committed {
             random_poly: TraceColumn::Heap(random_poly),
@@ -148,7 +148,7 @@ impl<F: WithSmallOrderMulGroup<3>> Committed<F> {
                     piece.push(outgoing_blind);
                     incoming_blind = outgoing_blind;
                     let piece = domain.coeff_from_vec(piece);
-                    transcript.write(&CS::commit(params, &piece)).map_err(Error::from)?;
+                    transcript.write(&CS::try_commit(params, &piece)?).map_err(Error::from)?;
                     let _spill = context.span("quotient.spill_piece");
                     h_pieces.push(TraceColumn::store(piece, domain.k(), &storage)?);
                 }
@@ -174,7 +174,10 @@ impl<F: WithSmallOrderMulGroup<3>> Committed<F> {
         // Compute commitments to each h(X) piece
         let h_commitments: Vec<_> = {
             let _phase = context.span("quotient.commit_pieces");
-            h_pieces.iter().map(|h_piece| CS::commit(params, h_piece)).collect()
+            h_pieces
+                .iter()
+                .map(|h_piece| CS::try_commit(params, h_piece))
+                .collect::<std::io::Result<_>>()?
         };
 
         // Hash each h(X) piece
